@@ -519,7 +519,9 @@ NGX
 NGX
 
   if [ "$client_ok" = 1 ]; then
-    printf '{"slots":%d}\n' "$TERM_SLOTS" > "$WORK/info.json"
+    # deadline = the job clock + safe session margin; the client shows the countdown.
+    printf '{"slots":%d,"deadline":%d}\n' "$TERM_SLOTS" \
+      "$(( ${JOB_START:-$(date +%s)} + SESSION_SECONDS ))" > "$WORK/info.json"
     : > "$WORK/nginx-slots.conf"
     for i in $(seq 1 "$TERM_SLOTS"); do
       port=$((TTYD_SLOT_BASE + i - 1))

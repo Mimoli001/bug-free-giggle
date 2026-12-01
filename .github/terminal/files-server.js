@@ -13,6 +13,7 @@
 const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
@@ -50,6 +51,66 @@ const MIME = {
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp', '.ico', '.svg']);
 
 const httpErr = (code, message) => Object.assign(new Error(message), { httpCode: code });
+
+/* ------------------------------------------------------------------ stats */
+
+/* Small host-side sampler for the terminal HUD.  The client polls /files/api/stats
+ * only when the "System stats" switch is on; everything here is best-effort. */
+function cpuTimes() {
+  let idle = 0, total = 0;
+  for (const c of os.cpus()) {
+    for (const t of Object.values(c.times)) total += t;
+    idle += c.times.idle;
+  }
+  return { idle, total };
+}
+let cpuPrev = null;
+
+function cpuUsage() {
+  const now = cpuTimes();
+  if (!cpuPrev) { cpuPrev = now; return 0; }   // first sample: no delta yet
+  const dTotal = now.total - cpuPrev.total, dIdle = now.idle - cpuPrev.idle;
+  cpuPrev = now;
+  if (dTotal <= 0) return 0;
+  return Math.max(0, Math.min(100, 100 * (1 - dIdle / dTotal)));
+}
+
+async function memoryStats() {
+  let total = os.totalmem(), avail = os.freemem();
+  try {                                   // MemAvailable is more accurate than os.freemem()
+    const mi = await fsp.readFile('/proc/meminfo', 'utf8');
+    const pick = k => {
+      const m = mi.match(new RegExp('^' + k + ':\\s+(\\d+) kB', 'm'));
+      return m ? +m[1] * 1024 : 0;
+    };
+    const t = pick('MemTotal'), a = pick('MemAvailable');
+    if (t) { total = t; if (a) avail = a; }
+  } catch {}
+  const used = Math.max(0, total - avail);
+  return { total, used, pct: total ? 100 * used / total : 0 };
+}
+
+async function systemStats() {
+  const mem = await memoryStats();
+  let total = 0, free = 0;
+  try {
+    if (typeof fsp.statfs === 'function') {
+      const st = await fsp.statfs(ROOT);
+      total = st.blocks * st.bsize;
+      free = st.bavail * st.bsize;
+    }
+  } catch {}
+  const used = Math.max(0, total - free);
+  return {
+    ok: true,
+    cpu: +cpuUsage().toFixed(1),
+    cores: os.cpus().length,
+    load: +(os.loadavg()[0] || 0).toFixed(2),
+    uptime: Math.round(os.uptime()),
+    mem: { total: mem.total, used: mem.used, pct: +mem.pct.toFixed(1) },
+    disk: { total, used, pct: total ? +(100 * used / total).toFixed(1) : 0 },
+  };
+}
 
 /* ------------------------------------------------------------------ paths */
 
@@ -378,6 +439,7 @@ async function handle(req, res) {
   const q = url.searchParams;
 
   if (p === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, root: routeLabel() });
+  if (p === '/api/stats' && req.method === 'GET') return json(res, 200, await systemStats());
   if (p === '/api/list' && req.method === 'GET') return json(res, 200, await listDir(q.get('path') || ''));
   if (p === '/api/read' && req.method === 'GET') return json(res, 200, await readFile(q.get('path') || ''));
 

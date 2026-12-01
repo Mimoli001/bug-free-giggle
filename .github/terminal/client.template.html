@@ -31,7 +31,8 @@ body{background:var(--bg);color:var(--txt);overflow:hidden;
 #app{height:100%;height:100dvh;display:flex;flex-direction:column;min-height:0}
 button{font:inherit;color:inherit}
 ::selection{background:rgba(255,255,255,.25)}
-#top,#top *,#menu,#menu *,#empty,#empty *,#keys,#keys *,#toast,#stage,.twrap{box-sizing:border-box}
+#top,#top *,#menu,#menu *,#empty,#empty *,#keys,#keys *,#toast,#stage,.twrap,
+#hud,#hud *,#settings,#settings *{box-sizing:border-box}
 
 /* ---------------------------------------------------------------- top bar */
 #top{position:relative;z-index:30;display:flex;align-items:center;gap:9px;
@@ -101,6 +102,47 @@ button{font:inherit;color:inherit}
   border:1px solid var(--line2);border-radius:2px;background:var(--raise);
   color:var(--txt);font-size:15px;line-height:1;cursor:pointer}
 .fsrow button:hover{background:#fff;color:#000}
+
+/* ---------------------------------------------------------------- hud */
+/* Tiny, dim overlay in the bottom-right corner. Off by default except for the session timer. */
+#hud{position:fixed;right:10px;bottom:calc(8px + env(safe-area-inset-bottom));z-index:20;
+  display:flex;flex-direction:column;align-items:flex-end;gap:1px;pointer-events:none;
+  font-size:10.5px;line-height:1.35;color:rgba(255,255,255,.38);text-align:right;
+  font-variant-numeric:tabular-nums;text-shadow:0 1px 2px #000c;
+  user-select:none;-webkit-user-select:none}
+#hud[hidden],#hud .hud-line[hidden]{display:none}
+#hud .hud-line{white-space:nowrap}
+#hud .warn{color:rgba(245,185,66,.85)}
+#hud .bad{color:rgba(255,92,92,.9)}
+@media (hover:none) and (pointer:coarse){
+  #hud{bottom:calc(54px + env(safe-area-inset-bottom))}
+}
+
+/* ---------------------------------------------------------------- settings */
+#settings{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:16px;
+  background:rgba(0,0,0,.65);backdrop-filter:blur(3px)}
+#settings[hidden]{display:none}
+.modal-card{width:min(380px,100%);overflow:hidden;border:1px solid var(--line2);
+  border-radius:2px;background:#000;box-shadow:0 24px 60px #000c}
+.modal-head{display:flex;align-items:center;gap:10px;height:44px;padding:0 6px 0 14px;
+  border-bottom:1px solid var(--line);font-size:12.5px}
+.modal-head b{font-weight:600}
+.modal-head .ib{margin-left:auto}
+.setrow{display:flex;align-items:center;justify-content:space-between;gap:14px;height:46px;
+  padding:0 14px;font-size:12.5px;color:var(--muted);cursor:pointer}
+.setrow:hover{background:#ffffff06}
+.setrow+.setrow{border-top:1px solid rgba(255,255,255,.07)}
+.sw{position:relative;flex:0 0 auto;width:38px;height:21px}
+.sw input{position:absolute;inset:0;z-index:2;margin:0;opacity:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:11px;border:1px solid var(--line2);
+  background:#0a0a0a;transition:background .15s,border-color .15s}
+.sw i::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;
+  border-radius:50%;background:rgba(255,255,255,.45);
+  transition:transform .15s,background .15s}
+.sw input:checked+i{background:#fff;border-color:#fff}
+.sw input:checked+i::after{transform:translateX(17px);background:#000}
+.sw input:focus-visible+i{outline:2px solid #fff;outline-offset:2px}
+.sethint{margin:0;padding:10px 14px 14px;font-size:11px;line-height:1.6;color:var(--dim)}
 
 /* ---------------------------------------------------------------- stage */
 #stage{position:relative;flex:1 1 auto;min-height:0;display:grid;gap:8px;padding:8px;
@@ -243,6 +285,15 @@ button{font:inherit;color:inherit}
       <div class="fsrow"><span>Font size</span><span class="sp"></span>
         <button id="fsMinus" aria-label="Smaller">−</button><b id="fsVal">15</b>
         <button id="fsPlus" aria-label="Larger">+</button></div>
+      <div class="sep"></div>
+      <button class="mi" id="mSettings" role="menuitem">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"
+             stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="8" cy="8" r="2.3"/>
+          <path d="M8 1.9v1.7M8 12.4v1.7M1.9 8h1.7M12.4 8h1.7
+                   M3.7 3.7l1.2 1.2M11.1 11.1l1.2 1.2
+                   M12.3 3.7l-1.2 1.2M4.9 11.1l-1.2 1.2"/></svg>
+        <span>Settings</span></button>
     </div>
   </header>
 
@@ -276,6 +327,27 @@ button{font:inherit;color:inherit}
         <path d="M2.8 6.4v6a1.8 1.8 0 0 0 1.8 1.8h3.9"/></svg>
       Paste</button>
   </footer>
+</div>
+<div id="hud" hidden>
+  <div class="hud-line" id="hudTime"></div>
+  <div class="hud-line" id="hudStats"></div>
+  <div class="hud-line" id="hudExtra"></div>
+</div>
+<div id="settings" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <b id="settingsTitle">Settings</b>
+      <button class="ib" id="setClose" title="Close" aria-label="Close settings">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"
+             stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg></button>
+    </div>
+    <label class="setrow"><span>Session timer</span>
+      <span class="sw"><input type="checkbox" id="setTime"><i></i></span></label>
+    <label class="setrow"><span>System stats</span>
+      <span class="sw"><input type="checkbox" id="setStats"><i></i></span></label>
+    <p class="sethint">The timer counts down to the session safety margin. System stats
+      come from the runner host and are only queried while enabled.</p>
+  </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>/*XTERM_JS*/</script>
@@ -315,6 +387,18 @@ let font = Math.min(34, Math.max(9, parseInt(store.get("fs"), 10) || 15));
 const terms = new Map();                         // slot -> record
 let paneA = 0, paneB = 0, active = 0;            // paneB = 0 -> single view
 let touched = [];                                // most recently focused slots first
+
+/* ---------------------------------------------------------------- hud state */
+const HUD_KEY = "term.hud.v1";
+const hud = { time: true, stats: false };        // defaults: timer on, stats off
+let deadline = 0, clockSkew = 0, statsTimer = 0, statsBusy = false;
+try {
+  const s = JSON.parse(store.get(HUD_KEY) || "null");
+  if (s && typeof s === "object") {
+    if (typeof s.time === "boolean") hud.time = s.time;
+    if (typeof s.stats === "boolean") hud.stats = s.stats;
+  }
+} catch (e) {}
 
 /* --------------------------------------------- RTL shaping (per terminal) */
 const RTL_CH = /[\u0590-\u08FF\u200F\uFB1D-\uFDFF\uFE70-\uFEFF]/;
@@ -819,6 +903,84 @@ function setFont(f) {
   rAF(() => { fitSlot(paneA); fitSlot(paneB); });
 }
 
+/* ---------------------------------------------------------------- hud ui */
+function saveHud() { store.set(HUD_KEY, JSON.stringify(hud)); }
+
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const p = n => String(n).padStart(2, "0");
+  return h > 0 ? h + ":" + p(m) + ":" + p(s) : m + ":" + p(s);
+}
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d) return d + "d " + h + "h";
+  if (h) return h + "h " + m + "m";
+  return m + "m";
+}
+
+function hudTimeTick() {
+  const el = $("#hudTime");
+  if (!hud.time) { el.hidden = true; return; }
+  el.hidden = false;
+  if (!deadline) { el.textContent = "session timer unavailable"; el.className = "hud-line"; return; }
+  const left = deadline - (Date.now() / 1000 + clockSkew);
+  if (left <= 0) { el.textContent = "session ending"; el.className = "hud-line bad"; return; }
+  el.textContent = fmtClock(left) + " left";
+  el.className = "hud-line" + (left <= 300 ? " bad" : left <= 900 ? " warn" : "");
+}
+
+function renderStats(s) {
+  const gb = n => (n / 1073741824).toFixed(1);
+  const pct = n => Math.round(n) + "%";
+  const disk = s.disk && s.disk.total ? pct(s.disk.pct) : "—";
+  $("#hudStats").textContent = "CPU " + pct(s.cpu) + " · RAM " +
+    gb(s.mem.used) + "/" + gb(s.mem.total) + "G · Disk " + disk;
+  $("#hudExtra").textContent = "load " + (+s.load).toFixed(2) + " · " + s.cores +
+    " cores · up " + fmtUptime(s.uptime);
+}
+
+async function statsTick() {
+  if (!hud.stats || document.hidden || statsBusy) return;
+  statsBusy = true;
+  try {
+    const r = await tf("/files/api/stats");
+    if (!r.ok) throw new Error("stats unavailable");
+    renderStats(await r.json());
+  } catch (e) {
+    $("#hudStats").textContent = "stats unavailable";
+    $("#hudExtra").textContent = "";
+  } finally { statsBusy = false; }
+}
+
+function applyHud() {
+  $("#setTime").checked = hud.time;
+  $("#setStats").checked = hud.stats;
+  $("#hudTime").hidden = !hud.time;
+  $("#hudStats").hidden = !hud.stats;
+  $("#hudExtra").hidden = !hud.stats;
+  $("#hud").hidden = !hud.time && !hud.stats;
+  if (hud.stats) {
+    statsTick();
+    if (!statsTimer) statsTimer = setInterval(statsTick, 2000);
+  } else if (statsTimer) {
+    clearInterval(statsTimer); statsTimer = 0;
+  }
+  hudTimeTick();
+}
+
+function openSettings() {
+  $("#setTime").checked = hud.time;
+  $("#setStats").checked = hud.stats;
+  $("#settings").hidden = false;
+  try { $("#setClose").focus(); } catch (e) {}
+}
+function closeSettings() {
+  $("#settings").hidden = true;
+  try { $("#bMore").focus(); } catch (e) {}
+}
+
 $("#fsVal").textContent = font;
 $("#bNew").addEventListener("click", () => {
   const s = firstFree();
@@ -858,13 +1020,29 @@ $("#mCopy").addEventListener("click", () => {
 $("#fsMinus").addEventListener("click", () => setFont(font - 1));
 $("#fsPlus").addEventListener("click", () => setFont(font + 1));
 
+$("#mSettings").addEventListener("click", () => { closeMenu(); openSettings(); });
+$("#setClose").addEventListener("click", closeSettings);
+$("#settings").addEventListener("click", ev => {
+  if (ev.target === $("#settings")) closeSettings();
+});
+$("#setTime").addEventListener("change", ev => {
+  hud.time = ev.target.checked; saveHud(); applyHud();
+});
+$("#setStats").addEventListener("change", ev => {
+  hud.stats = ev.target.checked; saveHud(); applyHud();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { hudTimeTick(); if (hud.stats) statsTick(); }
+});
+
 document.addEventListener("mousedown", ev => {
   if ($("#menu").hidden) return;
   if (!$("#menu").contains(ev.target) && !$("#bMore").contains(ev.target)) closeMenu();
 }, true);
 document.addEventListener("keydown", ev => {
-  if (ev.key !== "Escape" || $("#menu").hidden) return;
-  closeMenu();
+  if (ev.key !== "Escape") return;
+  if (!$("#settings").hidden) { ev.preventDefault(); closeSettings(); return; }
+  if (!$("#menu").hidden) closeMenu();
 }, true);
 
 $("#tabs").addEventListener("keydown", ev => {
@@ -912,8 +1090,11 @@ async function loadInfo() {
   try {
     const r = await tf("/info");
     if (!r.ok) return;
+    const d = Date.parse(r.headers.get("date") || "");
+    if (!Number.isNaN(d)) clockSkew = d / 1000 - Date.now() / 1000;
     const j = await r.json();
     if (j && j.slots >= 1) SLOTS = Math.min(12, j.slots | 0);
+    if (j && Number(j.deadline) > 0) deadline = Number(j.deadline);
   } catch (e) {}
 }
 
@@ -930,6 +1111,8 @@ function fontsReady() {
   await fontsReady();
   restore();
   layout();
+  setInterval(hudTimeTick, 1000);
+  applyHud();
   document.body.classList.add("ready");
   if (matchMedia("(pointer:fine)").matches) focusTerm(active);
   setTimeout(() => { fitSlot(paneA); fitSlot(paneB); }, 60);
