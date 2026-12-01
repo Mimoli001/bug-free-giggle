@@ -83,7 +83,12 @@ jobs:
           # The boot step deliberately sends the ephemeral URL to Telegram when Telegram is
           # configured, rather than printing it in public Actions logs. Also surface it here
           # in this step's summary, but only when HTTP basic auth protects the terminal.
-          url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
+          url=""
+          for _ in $(seq 1 30); do
+            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
+            [ -n "$url" ] && break
+            sleep 2
+          done
           if [ -n "$url" ] && [ -n "$TTYD_PASS" ]; then
             echo "Protected terminal URL: $url"
             {
