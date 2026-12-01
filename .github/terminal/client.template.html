@@ -32,7 +32,7 @@ body{background:var(--bg);color:var(--txt);overflow:hidden;
 button{font:inherit;color:inherit}
 ::selection{background:rgba(255,255,255,.25)}
 #top,#top *,#menu,#menu *,#empty,#empty *,#keys,#keys *,#toast,#stage,.twrap,
-#hud,#hud *,#settings,#settings *{box-sizing:border-box}
+#hud,#hud *,#settings,#settings *,#frozen,#frozen *{box-sizing:border-box}
 
 /* ---------------------------------------------------------------- top bar */
 #top{position:relative;z-index:30;display:flex;align-items:center;gap:9px;
@@ -45,13 +45,29 @@ button{font:inherit;color:inherit}
 .brand .ac{stroke:var(--accent)}
 .brand .divider{width:1px;height:18px;margin-left:9px;background:var(--line2)}
 
-#tabs{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:5px;height:100%;
-  padding:0 1px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+#tabs{position:relative;flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:5px;
+  height:100%;padding:0 1px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
 #tabs::-webkit-scrollbar{display:none}
 .tab{position:relative;flex:0 0 auto;display:flex;align-items:center;gap:7px;
-  max-width:200px;height:30px;padding:0 5px 0 10px;border:1px solid transparent;
+  max-width:200px;height:30px;padding:0 5px 0 7px;border:1px solid transparent;
   border-radius:2px;color:var(--muted);cursor:pointer;
   transition:background .13s,color .13s,border-color .13s}
+.tab .grip{flex:0 0 auto;width:12px;height:15px;opacity:0;cursor:grab;
+  touch-action:none;color:inherit;
+  background-image:radial-gradient(circle,currentColor 1px,transparent 1.15px);
+  background-size:5px 5px;background-position:1px 1px;background-repeat:repeat;
+  transition:opacity .12s}
+.tab:hover .grip,.tab:focus-visible .grip{opacity:.4}
+.tab .grip:active{cursor:grabbing}
+@media (hover:none) and (pointer:coarse){.tab .grip{opacity:.35}}
+.tab.dragging{opacity:.28}
+.tab.clone{position:fixed;z-index:120;margin:0;pointer-events:none;box-sizing:border-box;
+  background:#000;border-color:var(--line2);box-shadow:0 10px 28px #000b;
+  transform-origin:top left;will-change:transform}
+#drop-line{position:absolute;top:3px;bottom:3px;width:2px;border-radius:1px;
+  background:#fff;box-shadow:0 0 8px rgba(255,255,255,.6);pointer-events:none;
+  z-index:6;display:none}
+body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
 .tab:hover{background:#ffffff07;color:var(--txt)}
 .tab.active{background:#000;border-color:#fff;color:#fff}
 .tab.insplit{border-color:rgba(255,255,255,.55);background:transparent}
@@ -143,6 +159,23 @@ button{font:inherit;color:inherit}
 .sw input:checked+i::after{transform:translateX(17px);background:#000}
 .sw input:focus-visible+i{outline:2px solid #fff;outline-offset:2px}
 .sethint{margin:0;padding:10px 14px 14px;font-size:11px;line-height:1.6;color:var(--dim)}
+
+/* ---------------------------------------------------------------- frozen */
+/* A non-blocking banner: the frozen buffer stays visible and scrollable while the next run boots. */
+#frozen{position:fixed;left:50%;transform:translateX(-50%);
+  top:calc(var(--top) + env(safe-area-inset-top) + 10px);z-index:45;
+  max-width:calc(100vw - 24px);pointer-events:none}
+#frozen[hidden]{display:none}
+.frozen-card{display:flex;align-items:center;gap:10px;padding:8px 13px;
+  border:1px solid var(--line2);border-radius:2px;background:rgba(0,0,0,.87);
+  backdrop-filter:blur(8px);box-shadow:0 10px 30px #000a;
+  font-size:11.5px;color:var(--muted)}
+.frozen-card b{display:block;color:var(--txt);font-size:12px;font-weight:600}
+.frozen-card small{display:block;margin-top:1px;color:var(--dim);line-height:1.45}
+.frozen-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:var(--warn);
+  animation:pulse 1.6s ease-in-out infinite}
+#hud .frozen-line{color:rgba(245,185,66,.8)}
+.tab[data-st="frozen"] .dot{background:var(--warn);animation:pulse 2s infinite}
 
 /* ---------------------------------------------------------------- stage */
 #stage{position:relative;flex:1 1 auto;min-height:0;display:grid;gap:8px;padding:8px;
@@ -346,7 +379,14 @@ button{font:inherit;color:inherit}
     <label class="setrow"><span>System stats</span>
       <span class="sw"><input type="checkbox" id="setStats"><i></i></span></label>
     <p class="sethint">The timer counts down to the session safety margin. System stats
-      come from the runner host and are only queried while enabled.</p>
+      come from the runner host and are only queried while enabled. Drag tabs to reorder
+      them (on touch use the grip; Alt+←/→ moves the focused tab).</p>
+  </div>
+</div>
+<div id="frozen" hidden role="status" aria-live="polite">
+  <div class="frozen-card">
+    <span class="frozen-dot"></span>
+    <div><b>Session frozen</b><small id="frozenMsg">Waiting for the next run…</small></div>
   </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -380,11 +420,13 @@ const THEME = {
 };
 
 const UI_KEY = "term.ui.v2";                     // v2: multi-terminal layout state
-const ST_TXT = { on: "Connected", wait: "Connecting", off: "Disconnected — retrying" };
+const ST_TXT = { on: "Connected", wait: "Connecting", off: "Disconnected — retrying",
+  frozen: "Frozen — waiting for the next session" };
 
 let SLOTS = 6;                                   // updated from /info at boot
 let font = Math.min(34, Math.max(9, parseInt(store.get("fs"), 10) || 15));
 const terms = new Map();                         // slot -> record
+let order = [];                                  // visible tab order (slots), independent of pane layout
 let paneA = 0, paneB = 0, active = 0;            // paneB = 0 -> single view
 let touched = [];                                // most recently focused slots first
 
@@ -392,6 +434,9 @@ let touched = [];                                // most recently focused slots 
 const HUD_KEY = "term.hud.v1";
 const hud = { time: true, stats: false };        // defaults: timer on, stats off
 let deadline = 0, clockSkew = 0, statsTimer = 0, statsBusy = false;
+let jobStart = 0, fixed = false, liveUrl = "";   // session identity and next-run discovery
+let frozen = false, frozenJob = 0, frozenDeadline = 0;
+let resumeTimer = 0, probeBusy = false, redirecting = false, frozenTicks = 0;
 try {
   const s = JSON.parse(store.get(HUD_KEY) || "null");
   if (s && typeof s === "object") {
@@ -557,18 +602,29 @@ function tf(url) {
   return fetch(url, opt);
 }
 
+/* Cross-origin probe: keep it a simple CORS GET (no cache option, no custom headers), otherwise
+   browsers may preflight and raw.githubusercontent.com does not answer OPTIONS. The unique `t`
+   query already bypasses the browser cache. */
+function tfx(url) {
+  const opt = { mode: "cors" };
+  try { if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) opt.signal = AbortSignal.timeout(8000); } catch (e) {}
+  return fetch(url, opt);
+}
+
 function connect(t) {
   if (t.closed) return;
+  if (frozen) { setState(t, "frozen"); return; }
   if (t.ws) { try { t.ws.close(); } catch (e) {} t.ws = null; }
   setState(t, "wait");
   (async () => {
     let token = "";
     try { token = (await (await tf("/t" + t.slot + "/token")).json()).token || ""; } catch (e) {}
-    if (!t.closed) openWS(t, token);
+    if (!t.closed && !frozen) openWS(t, token);
   })();
 }
 
 function openWS(t, token) {
+  if (frozen) return;
   const proto = location.protocol === "https:" ? "wss://" : "ws://";
   let ws;
   try { ws = new WebSocket(proto + location.host + "/t" + t.slot + "/ws", ["tty"]); }
@@ -594,6 +650,7 @@ function openWS(t, token) {
     if (t.ws !== ws) return;
     t.ws = null;
     if (t.closed) return;
+    if (frozen) { setState(t, "frozen"); return; }
     t.tries += 1;
     setState(t, t.tries >= 3 ? "off" : "wait");
     retryLater(t);
@@ -602,10 +659,11 @@ function openWS(t, token) {
 
 function retryLater(t) {
   const n = Math.max(1, t.tries || 1);
-  setTimeout(() => { if (!t.closed) connect(t); }, Math.min(700 * n, 5000));
+  setTimeout(() => { if (!t.closed && !frozen) connect(t); }, Math.min(700 * n, 5000));
 }
 
 function sendBytes(t, bytes) {
+  if (frozen) return;
   const ws = t.ws;
   if (!ws || ws.readyState !== 1) return;
   const m = new Uint8Array(bytes.length + 1);
@@ -616,6 +674,7 @@ function sendStr(t, s) { sendBytes(t, enc.encode(s)); }
 
 /* ------------------------------------------------------------- lifecycle */
 function openSlot(slot) {
+  if (frozen) { toast("Session is frozen — waiting to resume"); return; }
   if (terms.has(slot)) { focusSlot(slot); return; }
   const t = {
     slot, ws: null, tries: 0, closed: false, st: "", title: "",
@@ -643,13 +702,18 @@ function openSlot(slot) {
   t.tab.role = "tab";
   t.tab.tabIndex = 0;
   t.tab.dataset.slot = String(slot);
-  t.tab.innerHTML = '<span class="dot"></span><span class="lbl"></span>' +
+  t.tab.innerHTML = '<span class="grip" aria-hidden="true"></span>' +
+    '<span class="dot"></span><span class="lbl"></span>' +
     '<button class="x" tabindex="-1" aria-label="Close terminal">' + CLOSE_SVG + "</button>";
   t.tab.querySelector(".lbl").textContent = tabLabel(t);
   t.tab.querySelector(".x").addEventListener("click", ev => {
     ev.stopPropagation(); ev.preventDefault(); closeSlot(slot);
   });
-  t.tab.addEventListener("click", () => focusSlot(slot));
+  t.tab.addEventListener("click", () => {
+    if (Date.now() < suppressTabClick) return;
+    focusSlot(slot);
+  });
+  t.tab.addEventListener("pointerdown", ev => beginTabDrag(t, ev));
   t.tab.addEventListener("keydown", ev => {
     if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); focusSlot(slot); }
   });
@@ -659,6 +723,7 @@ function openSlot(slot) {
   $("#tabs").appendChild(t.tab);
 
   terms.set(slot, t);
+  if (order.indexOf(slot) < 0) order.push(slot);
   ro.observe(t.wrap);
   wireTerm(t);
   setState(t, "wait");
@@ -677,6 +742,161 @@ function openSlot(slot) {
 
 function scrollTab(tab) {
   try { tab.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) {}
+}
+
+/* ---------------------------------------------------------------- tab order */
+let suppressTabClick = 0;
+let tabDrag = null, dropLine = null;
+
+function ensureDropLine() {
+  if (!dropLine) {
+    dropLine = document.createElement("div");
+    dropLine.id = "drop-line";
+    $("#tabs").appendChild(dropLine);
+  }
+  return dropLine;
+}
+
+function placeSlot(slot, index) {
+  const from = order.indexOf(slot);
+  const t = terms.get(slot);
+  if (from < 0 || !t) return;
+  order.splice(from, 1);
+  index = Math.max(0, Math.min(index, order.length));
+  order.splice(index, 0, slot);
+  const refSlot = order[index + 1];
+  $("#tabs").insertBefore(t.tab, refSlot ? terms.get(refSlot).tab : null);
+  persist();
+  scrollTab(t.tab);
+}
+
+function moveTab(slot, delta) {
+  const i = order.indexOf(slot), j = i + delta;
+  if (i < 0 || j < 0 || j >= order.length) return false;
+  placeSlot(slot, j);
+  return true;
+}
+
+function beginTabDrag(t, ev) {
+  if (ev.button !== 0 || ev.isPrimary === false || tabDrag) return;
+  if (ev.target.closest(".x")) return;
+  const grip = ev.target.closest(".grip");
+  if (matchMedia("(pointer:coarse)").matches && !grip) return;  // touch: use the grip
+  const tab = t.tab, rect = tab.getBoundingClientRect();
+  const d = tabDrag = {
+    t, tab, pid: ev.pointerId, x: ev.clientX, y: ev.clientY,
+    grabX: ev.clientX - rect.left, grabY: ev.clientY - rect.top,
+    started: false, dropIndex: order.indexOf(t.slot), clone: null, raf: 0,
+    lastX: ev.clientX, move: null, up: null, cancel: null,
+  };
+  d.move = e2 => {
+    if (tabDrag !== d || e2.pointerId !== d.pid) return;
+    d.lastX = e2.clientX;
+    if (!d.started) {
+      if (Math.hypot(e2.clientX - d.x, e2.clientY - d.y) < 5) return;
+      startTabDrag(d);
+    }
+    e2.preventDefault();
+    if (d.clone) {
+      d.clone.style.transform =
+        "translate3d(" + (e2.clientX - d.grabX) + "px," + (e2.clientY - d.grabY) + "px,0)";
+    }
+    updateDropTarget(d, e2.clientX);
+  };
+  d.up = e2 => {
+    if (tabDrag !== d || e2.pointerId !== d.pid) return;
+    endTabDrag(d, d.started);
+  };
+  d.cancel = e2 => {
+    if (tabDrag === d && e2.pointerId === d.pid) endTabDrag(d, false);
+  };
+  tab.addEventListener("pointermove", d.move);
+  tab.addEventListener("pointerup", d.up);
+  tab.addEventListener("pointercancel", d.cancel);
+  try { tab.setPointerCapture(ev.pointerId); } catch (e) {}
+}
+
+function startTabDrag(d) {
+  d.started = true;
+  d.tab.classList.add("dragging");
+  document.body.classList.add("tab-dragging");
+  const r = d.tab.getBoundingClientRect();
+  const clone = d.tab.cloneNode(true);
+  clone.classList.remove("dragging");
+  clone.classList.add("clone");
+  clone.setAttribute("aria-hidden", "true");
+  clone.removeAttribute("role");
+  clone.removeAttribute("aria-selected");
+  clone.tabIndex = -1;
+  for (const b of clone.querySelectorAll("button")) b.tabIndex = -1;
+  clone.style.width = r.width + "px";
+  clone.style.height = r.height + "px";
+  clone.style.left = "0";
+  clone.style.top = "0";
+  clone.style.transform = "translate3d(" + r.left + "px," + r.top + "px,0)";
+  document.body.appendChild(clone);
+  d.clone = clone;
+  ensureDropLine();
+  updateDropTarget(d, d.lastX);
+  const frame = () => {
+    if (tabDrag !== d) return;
+    autoScrollTabs(d);
+    d.raf = requestAnimationFrame(frame);
+  };
+  d.raf = requestAnimationFrame(frame);
+}
+
+function updateDropTarget(d, x) {
+  const strip = $("#tabs");
+  const tabs = [...strip.querySelectorAll(".tab")].filter(el => el !== d.tab);
+  let index = tabs.length;
+  for (let i = 0; i < tabs.length; i++) {
+    const r = tabs[i].getBoundingClientRect();
+    if (x < r.left + r.width / 2) { index = i; break; }
+  }
+  d.dropIndex = index;
+  const line = ensureDropLine();
+  if (!tabs.length) { line.style.display = "none"; return; }
+  let px;
+  if (index < tabs.length) px = tabs[index].offsetLeft - 3;
+  else {
+    const last = tabs[tabs.length - 1];
+    px = last.offsetLeft + last.offsetWidth + 2;
+  }
+  line.style.left = Math.max(0, px) + "px";
+  line.style.display = "block";
+}
+
+function autoScrollTabs(d) {
+  const strip = $("#tabs"), r = strip.getBoundingClientRect(), edge = 28;
+  let dx = 0;
+  if (d.lastX < r.left + edge) dx = -Math.ceil((r.left + edge - d.lastX) / 4);
+  else if (d.lastX > r.right - edge) dx = Math.ceil((d.lastX - (r.right - edge)) / 4);
+  if (dx) {
+    const before = strip.scrollLeft;
+    strip.scrollLeft = before + Math.max(-14, Math.min(14, dx));
+    if (strip.scrollLeft !== before) updateDropTarget(d, d.lastX);
+  }
+}
+
+function endTabDrag(d, commit) {
+  if (!d || tabDrag !== d) return;
+  tabDrag = null;
+  if (d.raf) cancelAnimationFrame(d.raf);
+  d.tab.removeEventListener("pointermove", d.move);
+  d.tab.removeEventListener("pointerup", d.up);
+  d.tab.removeEventListener("pointercancel", d.cancel);
+  try {
+    if (d.tab.hasPointerCapture(d.pid)) d.tab.releasePointerCapture(d.pid);
+  } catch (e) {}
+  d.tab.classList.remove("dragging");
+  document.body.classList.remove("tab-dragging");
+  if (d.clone) d.clone.remove();
+  if (dropLine) dropLine.style.display = "none";
+  if (d.started) {
+    suppressTabClick = Date.now() + 350;
+    if (commit) placeSlot(d.t.slot, d.dropIndex);
+  }
 }
 
 function focusTerm(slot) {
@@ -726,8 +946,8 @@ function layout() {
     t.tab.tabIndex = t.slot === active ? 0 : -1;
   }
   $("#empty").hidden = terms.size > 0;
-  $("#bNew").disabled = !firstFree();
-  $("#bSplit").disabled = !terms.size;
+  $("#bNew").disabled = frozen || !firstFree();
+  $("#bSplit").disabled = frozen || !terms.size;
   $("#bSplit").classList.toggle("on", split);
   $("#bSplit").setAttribute("aria-pressed", split ? "true" : "false");
   $("#mCloseOthers").disabled = terms.size < 2;
@@ -737,6 +957,12 @@ function layout() {
 }
 
 function nearestOther(slot) {
+  // Follow the visible tab order first (the user may have dragged tabs); fall back to slot number.
+  const i = order.indexOf(slot);
+  if (i >= 0) {
+    for (let j = i + 1; j < order.length; j++) if (terms.has(order[j])) return order[j];
+    for (let j = i - 1; j >= 0; j--) if (terms.has(order[j])) return order[j];
+  }
   let best = 0, bd = Infinity;
   for (const s of terms.keys()) {
     if (s === slot) continue;
@@ -758,6 +984,7 @@ function closeSlot(slot) {
   t.wrap.remove();
   t.tab.remove();
   terms.delete(slot);
+  order = order.filter(s => s !== slot);
   touched = touched.filter(s => s !== slot);
 
   if (paneB === slot) {
@@ -778,6 +1005,7 @@ function pickOther(slot) {
 }
 
 function toggleSplit() {
+  if (frozen) { toast("Session is frozen — waiting to resume"); return; }
   if (paneB) {
     paneB = 0;
     if (active !== paneA) active = paneA;
@@ -802,7 +1030,7 @@ function toggleSplit() {
 
 function persist() {
   store.set(UI_KEY, JSON.stringify({
-    slots: [...terms.keys()], paneA, paneB, active,
+    slots: order.slice(), paneA, paneB, active,
   }));
 }
 
@@ -920,13 +1148,176 @@ function fmtUptime(sec) {
   return m + "m";
 }
 
+/* ---------------------------------------------------------------- frozen / resume */
+function b64url(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function unb64url(text) {
+  text = text.replace(/-/g, "+").replace(/_/g, "/");
+  while (text.length % 4) text += "=";
+  const bin = atob(text), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function encodeResumeState() {
+  return b64url(enc.encode(JSON.stringify({
+    v: 1, slots: order.slice(), paneA, paneB, active, font,
+    hud: { time: hud.time, stats: hud.stats },
+  })));
+}
+function readResumeState() {
+  if (!location.hash.startsWith("#resume=")) return null;
+  try {
+    const o = JSON.parse(dec.decode(unb64url(location.hash.slice(8))));
+    return o && o.v === 1 ? o : null;
+  } catch (e) { return null; }
+}
+function frozenMsg(text) { $("#frozenMsg").textContent = text; }
+
+function freezeSession() {
+  if (frozen) return;
+  frozen = true;
+  frozenJob = jobStart;
+  frozenDeadline = deadline;
+  frozenTicks = 0;
+  document.body.classList.add("frozen");
+  $("#frozen").hidden = false;
+  frozenMsg(fixed
+    ? "Waiting for the next run at this link…"
+    : liveUrl
+      ? "Waiting for the next run to continue this session…"
+      : "Session paused. Open the newest session link from Actions or Telegram.");
+  closeMenu();
+  if (!$("#settings").hidden) closeSettings();
+  for (const t of terms.values()) {
+    if (t.ws) {
+      const ws = t.ws;
+      t.ws = null;
+      try { ws.close(4000, "session frozen"); } catch (e) {}
+    }
+    try { t.term.options.disableStdin = true; } catch (e) {}
+    setState(t, "frozen");
+  }
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = 0; }
+  $("#hudStats").textContent = "paused";
+  $("#hudExtra").textContent = "";
+  layout();
+  hudTimeTick();
+  startResumeWatch();
+}
+
+function stopResumeWatch() {
+  if (resumeTimer) clearInterval(resumeTimer);
+  resumeTimer = 0;
+}
+function startResumeWatch() {
+  stopResumeWatch();
+  resumeTimer = setInterval(probeNext, 5000);
+  probeNext();
+}
+function updateFrozenHint() {
+  if (!frozen || frozenTicks !== 12) return;
+  frozenMsg(fixed
+    ? "Still waiting for the next run at this link…"
+    : "Still waiting. If this page does not resume, open the newest session link from Actions or Telegram.");
+}
+
+async function tryRedirect(url) {
+  let u;
+  try { u = new URL(url); } catch (e) { return false; }
+  if (u.protocol !== "https:" || u.origin === location.origin) return false;
+  const health = new URL("/healthz", u.origin);
+  let ok = false;
+  try { ok = (await tfx(health.href + "?t=" + Date.now())).ok; } catch (e) {}
+  if (!ok) {
+    frozenMsg("Next session found — waiting for it to come up…");
+    return false;
+  }
+  redirecting = true;
+  stopResumeWatch();
+  u.hash = "resume=" + encodeResumeState();
+  location.replace(u.href);
+  return true;
+}
+
+async function probeNext(force) {
+  if (!frozen || probeBusy || redirecting) return;
+  if (document.hidden && !force) return;
+  probeBusy = true;
+  try {
+    if (fixed) {
+      const r = await tf("/info?probe=" + Date.now());
+      if (r.ok) {
+        const j = await r.json();
+        const nj = Number(j.job) || 0;
+        if ((nj && nj > frozenJob) || (!nj && Number(j.deadline) > frozenDeadline)) {
+          resumeSession(j);
+          return;
+        }
+      }
+    } else if (liveUrl) {
+      const sep = liveUrl.indexOf("?") < 0 ? "?" : "&";
+      const r = await tfx(liveUrl + sep + "t=" + Date.now());
+      if (r.ok) {
+        const p = await r.json();
+        const url = typeof p.url === "string" ? p.url : "";
+        const pj = Number(p.job) || 0;
+        if (url && ((pj && pj > frozenJob) || (!pj && url !== location.origin))) {
+          if (await tryRedirect(url)) return;
+        }
+      }
+    }
+    frozenTicks += 1;
+    updateFrozenHint();
+  } catch (e) {
+    frozenTicks += 1;
+    updateFrozenHint();
+  } finally { probeBusy = false; }
+}
+
+function resumeSession(j) {
+  stopResumeWatch();
+  frozen = false;
+  redirecting = false;
+  frozenJob = 0;
+  frozenDeadline = 0;
+  document.body.classList.remove("frozen");
+  $("#frozen").hidden = true;
+  if (j) {
+    if (Number(j.job) > 0) jobStart = Number(j.job);
+    if (Number(j.deadline) > 0) deadline = Number(j.deadline);
+    const ns = Math.max(1, Math.min(12, Number(j.slots) || SLOTS));
+    for (const slot of [...terms.keys()]) if (slot > ns) closeSlot(slot);
+    SLOTS = ns;
+  }
+  for (const t of terms.values()) {
+    try { t.term.options.disableStdin = false; } catch (e) {}
+    t.tries = 0;
+    setState(t, "wait");
+    connect(t);
+  }
+  layout();
+  applyHud();
+  toast("Session resumed");
+}
+
 function hudTimeTick() {
+  if (!frozen && deadline) {
+    const left = deadline - (Date.now() / 1000 + clockSkew);
+    if (left <= 0) { freezeSession(); return; }
+  }
   const el = $("#hudTime");
   if (!hud.time) { el.hidden = true; return; }
   el.hidden = false;
+  if (frozen) {
+    el.textContent = "session frozen";
+    el.className = "hud-line frozen-line";
+    return;
+  }
   if (!deadline) { el.textContent = "session timer unavailable"; el.className = "hud-line"; return; }
   const left = deadline - (Date.now() / 1000 + clockSkew);
-  if (left <= 0) { el.textContent = "session ending"; el.className = "hud-line bad"; return; }
   el.textContent = fmtClock(left) + " left";
   el.className = "hud-line" + (left <= 300 ? " bad" : left <= 900 ? " warn" : "");
 }
@@ -942,15 +1333,18 @@ function renderStats(s) {
 }
 
 async function statsTick() {
-  if (!hud.stats || document.hidden || statsBusy) return;
+  if (frozen || !hud.stats || document.hidden || statsBusy) return;
   statsBusy = true;
   try {
     const r = await tf("/files/api/stats");
     if (!r.ok) throw new Error("stats unavailable");
-    renderStats(await r.json());
+    const data = await r.json();
+    if (!frozen) renderStats(data);
   } catch (e) {
-    $("#hudStats").textContent = "stats unavailable";
-    $("#hudExtra").textContent = "";
+    if (!frozen) {
+      $("#hudStats").textContent = "stats unavailable";
+      $("#hudExtra").textContent = "";
+    }
   } finally { statsBusy = false; }
 }
 
@@ -961,7 +1355,7 @@ function applyHud() {
   $("#hudStats").hidden = !hud.stats;
   $("#hudExtra").hidden = !hud.stats;
   $("#hud").hidden = !hud.time && !hud.stats;
-  if (hud.stats) {
+  if (hud.stats && !frozen) {
     statsTick();
     if (!statsTimer) statsTimer = setInterval(statsTick, 2000);
   } else if (statsTimer) {
@@ -1007,6 +1401,7 @@ $("#mCloseOthers").addEventListener("click", () => {
 });
 $("#mReconnect").addEventListener("click", () => {
   closeMenu();
+  if (frozen) { probeNext(true); toast("Checking for the next session…"); return; }
   for (const t of terms.values()) { t.tries = 0; connect(t); }
   toast("Reconnecting…");
   focusTerm(active);
@@ -1032,7 +1427,10 @@ $("#setStats").addEventListener("change", ev => {
   hud.stats = ev.target.checked; saveHud(); applyHud();
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) { hudTimeTick(); if (hud.stats) statsTick(); }
+  if (document.hidden) return;
+  if (frozen) { probeNext(true); return; }
+  hudTimeTick();
+  if (hud.stats) statsTick();
 });
 
 document.addEventListener("mousedown", ev => {
@@ -1047,11 +1445,20 @@ document.addEventListener("keydown", ev => {
 
 $("#tabs").addEventListener("keydown", ev => {
   if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-  const slots = [...terms.keys()];
+  const slots = order.length ? order : [...terms.keys()];
   const i = slots.indexOf(active);
   if (i < 0) return;
-  ev.preventDefault();
   const d = ev.key === "ArrowRight" ? 1 : -1;
+  ev.preventDefault();
+  if (ev.altKey) {
+    if (moveTab(active, d)) {
+      const t = terms.get(active);
+      t.tab.focus();
+      scrollTab(t.tab);
+      toast(tabLabel(t) + " moved");
+    }
+    return;
+  }
   const next = slots[(i + d + slots.length) % slots.length];
   focusSlot(next);
   scrollTab(terms.get(next).tab);
@@ -1068,9 +1475,9 @@ $("#keys").addEventListener("click", ev => {
 });
 
 /* ---------------------------------------------------------------- boot */
-function restore() {
-  let st = null;
-  try { st = JSON.parse(store.get(UI_KEY) || "null"); } catch (e) {}
+function restore(resume) {
+  let st = resume || null;
+  if (!st) { try { st = JSON.parse(store.get(UI_KEY) || "null"); } catch (e) {} }
   const open = [];
   if (st && Array.isArray(st.slots)) {
     for (const s of st.slots) {
@@ -1079,6 +1486,7 @@ function restore() {
   }
   if (!open.length) { openSlot(1); return; }
   for (const s of open) openSlot(s);
+  order = open.slice();
   const set = new Set(open);
   const a = set.has(st.paneA) ? st.paneA : open[0];
   const b = set.has(st.paneB) && st.paneB !== a ? st.paneB : 0;
@@ -1095,6 +1503,11 @@ async function loadInfo() {
     const j = await r.json();
     if (j && j.slots >= 1) SLOTS = Math.min(12, j.slots | 0);
     if (j && Number(j.deadline) > 0) deadline = Number(j.deadline);
+    if (j && Number(j.job) > 0) jobStart = Number(j.job);
+    if (j) {
+      fixed = !!j.fixed;
+      liveUrl = typeof j.live === "string" ? j.live : "";
+    }
   } catch (e) {}
 }
 
@@ -1108,9 +1521,23 @@ function fontsReady() {
 
 (async () => {
   await loadInfo();
+  const resume = readResumeState();
+  if (resume) {
+    if (Number.isFinite(resume.font)) font = Math.min(34, Math.max(9, resume.font | 0));
+    if (resume.hud) {
+      if (typeof resume.hud.time === "boolean") hud.time = resume.hud.time;
+      if (typeof resume.hud.stats === "boolean") hud.stats = resume.hud.stats;
+    }
+    store.set("fs", font);
+    saveHud();
+    $("#fsVal").textContent = font;
+  }
   await fontsReady();
-  restore();
+  restore(resume);
   layout();
+  if (resume) {
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+  }
   setInterval(hudTimeTick, 1000);
   applyHud();
   document.body.classList.add("ready");

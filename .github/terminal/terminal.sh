@@ -20,6 +20,8 @@ LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside 
 REMOTE_PORT=7706                                 # server-side Chrome browser backend (loopback only, proxied at /remote/)
 REMOTE_EGRESS_PORT=7707                          # loopback-only egress proxy used by the remote browser
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
+LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
+LIVE_FILE=current.json
 KEEP=3                                           # complete snapshots to keep (deeper fallback if the newest is damaged)
 CHUNK=1900M                                      # release assets are limited to 2 GiB
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
@@ -52,6 +54,29 @@ notify() {  # optional Telegram message (keeps the URL out of public logs)
 }
 assets() { gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true; }
 fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+
+# Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
+# The branch holds one parentless commit with the currently reachable URL; a frozen page polls
+# raw.githubusercontent.com, which sends CORS headers. Only publish when basic auth protects the
+# terminal: a public URL to an unauthenticated shell must never be discoverable this way.
+publish_live() {
+  local url="${1:-}" job="${2:-0}" json bsha tsha csha
+  [ -n "$url" ] || return 0
+  [ -n "${TTYD_PASS:-}" ] || { log "live pointer: TTYD_PASS is not set; not publishing an open terminal"; return 0; }
+  [ -n "${GH_TOKEN:-}" ] || { log "live pointer: GH_TOKEN is missing"; return 1; }
+  json=$(printf '{"url":"%s","job":%s,"ts":%s}' "$url" "$job" "$(date +%s)")
+  bsha=$(gh api "repos/$REPO/git/blobs" -f content="$json" -f encoding=utf-8 -q .sha 2>/dev/null) || return 1
+  tsha=$(printf '{"tree":[{"path":"%s","mode":"100644","type":"blob","sha":"%s"}]}' "$LIVE_FILE" "$bsha" \
+    | gh api "repos/$REPO/git/trees" -X POST --input - -q .sha 2>/dev/null) || return 1
+  csha=$(printf '{"message":"live terminal URL","tree":"%s","parents":[]}' "$tsha" \
+    | gh api "repos/$REPO/git/commits" -X POST --input - -q .sha 2>/dev/null) || return 1
+  if ! printf '{"sha":"%s","force":true}' "$csha" \
+      | gh api "repos/$REPO/git/refs/heads/$LIVE_BRANCH" -X PATCH --input - >/dev/null 2>&1; then
+    printf '{"ref":"refs/heads/%s","sha":"%s"}' "$LIVE_BRANCH" "$csha" \
+      | gh api "repos/$REPO/git/refs" -X POST --input - >/dev/null 2>&1 || return 1
+  fi
+  log "live pointer published: $LIVE_BRANCH/$LIVE_FILE"
+}
 
 # ---------------------------------------------------------------- restore
 restore() {
@@ -219,6 +244,7 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
+  local job="${JOB_START:-$(date +%s)}"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
   docker run -d --name $CNAME --init \
@@ -269,6 +295,30 @@ boot() {
     ensure_latest opencode @opencode/cli @opencode/cli
     ensure_latest 9router 9router 9router
   '
+  # Start the 9router gateway once per boot, detached from any terminal session. Its database,
+  # dashboard password and provider keys live in the persisted ~/.9router, so it comes back with
+  # the same configuration. --skip-update leaves version management to ensure_latest above.
+  docker exec -d -u $CUSER -e HOME="/home/$CUSER" $CNAME bash -lc '
+    # Match the installed node script path, not the word "9router" in this command line (pgrep
+    # would otherwise find this very shell and skip the launch).
+    if command -v pgrep >/dev/null 2>&1 && pgrep -f "/9router( |$)" >/dev/null 2>&1; then exit 0; fi
+    # The PID record is persisted with ~/.9router; on a fresh container those PIDs belong to
+    # unrelated processes, so drop the stale hint and let the launcher probe the port instead.
+    rm -f "$HOME/.9router/launcher.pid"
+    nohup 9router --no-browser --skip-update --port 20128 </dev/null >/tmp/9router.log 2>&1 &
+  '
+  local router_up=0
+  for _ in $(seq 1 30); do
+    if docker exec -u $CUSER $CNAME curl -sS -m 2 -o /dev/null http://127.0.0.1:20128/ 2>/dev/null; then
+      router_up=1; break
+    fi
+    sleep 1
+  done
+  if [ "$router_up" = 1 ]; then
+    log "9router is running in the background (127.0.0.1:20128)"
+  else
+    log "WARNING: 9router is not answering on 20128 yet; see /tmp/9router.log inside the container"
+  fi
   # Claude Code + Codex CLIs, latest by default (pin with CLAUDE_CODE_VERSION / CODEX_VERSION repo
   # variables). A failed install is logged but never blocks boot; the terminal does not depend on them.
   docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
@@ -446,7 +496,8 @@ boot() {
   for i in $(seq 1 "$TERM_SLOTS"); do
     port=$((TTYD_SLOT_BASE + i - 1))
     sess="main"; [ "$i" -gt 1 ] && sess="main-$i"
-    tmuxcmd="tmux -u new -A -s $sess \\; set -g status off \\; set -g set-clipboard on \\; set -g history-limit 50000 \\; set -g escape-time 10 || exec bash -l"
+    # Reopen in the directory captured before the previous run stopped (fallback: /workspaces).
+    tmuxcmd="c=\$(cat /persist/tmux/$sess.cwd 2>/dev/null || true); case \"\$c\" in /*) [ -d \"\$c\" ] || c=/workspaces;; *) c=/workspaces;; esac; tmux -u new -A -s $sess -c \"\$c\" \\; set -g status off \\; set -g set-clipboard on \\; set -g history-limit 50000 \\; set -g escape-time 10 || exec bash -l"
     nohup ttyd -W -i lo -p "$port" "${auth[@]}" \
       docker exec -it -u $CUSER -w /workspaces -e TERM=xterm-256color $CNAME bash -lc "$tmuxcmd" \
       >"$WORK/ttyd-$i.log" 2>&1 &
@@ -519,9 +570,16 @@ NGX
 NGX
 
   if [ "$client_ok" = 1 ]; then
-    # deadline = the job clock + safe session margin; the client shows the countdown.
-    printf '{"slots":%d,"deadline":%d}\n' "$TERM_SLOTS" \
-      "$(( ${JOB_START:-$(date +%s)} + SESSION_SECONDS ))" > "$WORK/info.json"
+    # deadline = the job clock + safe session margin; the client freezes there and looks for
+    # the next run. `job` identifies this run, `fixed` means the URL survives (named tunnel)
+    # and `live` is the CORS-readable pointer used when a quick tunnel gets a new hostname.
+    local fixed=false live_url=""
+    [ -n "${CF_TUNNEL_TOKEN:-}" ] && fixed=true
+    # A quick tunnel's hostname changes every run; expose the public pointer only when basic auth
+    # protects the shell (publish_live enforces the same rule, and a stale pointer must not be used).
+    [ -n "${TTYD_PASS:-}" ] && live_url="https://raw.githubusercontent.com/$REPO/$LIVE_BRANCH/$LIVE_FILE"
+    printf '{"slots":%d,"deadline":%d,"job":%d,"fixed":%s,"live":"%s"}\n' \
+      "$TERM_SLOTS" "$(( job + SESSION_SECONDS ))" "$job" "$fixed" "$live_url" > "$WORK/info.json"
     : > "$WORK/nginx-slots.conf"
     for i in $(seq 1 "$TERM_SLOTS"); do
       port=$((TTYD_SLOT_BASE + i - 1))
@@ -578,6 +636,14 @@ $auth_srv
       default_type application/json;
       add_header Cache-Control "no-store";
     }
+    # Unauthenticated liveness probe used by a frozen page before it follows a new URL.
+    location = /healthz {
+      auth_basic off;
+      add_header Access-Control-Allow-Origin "*" always;
+      add_header Cache-Control "no-store" always;
+      default_type application/json;
+      return 200 '{"ok":true}';
+    }
     location = /files { return 301 /files/; }
     location /files/ {
       proxy_pass http://127.0.0.1:$FILES_PORT;
@@ -620,6 +686,13 @@ http {
     listen 127.0.0.1:$TTYD_PORT;
     absolute_redirect off;
 $auth_srv
+    location = /healthz {
+      auth_basic off;
+      add_header Access-Control-Allow-Origin "*" always;
+      add_header Cache-Control "no-store" always;
+      default_type application/json;
+      return 200 '{"ok":true}';
+    }
     location = /files { return 301 /files/; }
     location /files/ {
       proxy_pass http://127.0.0.1:$FILES_PORT;
@@ -693,6 +766,9 @@ NGX
   if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
     nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" >"$WORK/cf.log" 2>&1 &
     log "named tunnel started (use your fixed hostname)"
+    if [ "$client_ok" = 1 ] && [ -n "${CF_TUNNEL_URL:-}" ]; then
+      publish_live "$CF_TUNNEL_URL" "$job" || log "warning: could not publish the live session pointer"
+    fi
   else
     nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$TTYD_PORT" >"$WORK/cf.log" 2>&1 &
     local url=""
@@ -700,6 +776,9 @@ NGX
       url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | head -1 || true)
       [ -n "$url" ] && break; sleep 2
     done
+    if [ "$client_ok" = 1 ] && [ -n "$url" ]; then
+      publish_live "$url" "$job" || log "warning: could not publish the live session pointer"
+    fi
     if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
       notify "Terminal ready: ${url:-<URL not ready, see Actions log>}"
       log "terminal URL sent to Telegram (not printed here)"
@@ -711,12 +790,27 @@ NGX
 }
 
 # ---------------------------------------------------------------- final / hold
+# Remember each tmux session's current directory in /persist (snapshotted). Running processes
+# cannot cross a runner boundary, but reconnecting shells then start where the user left them.
+snapshot_sessions() {
+  [ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null || true)" = true ] || return 0
+  timeout 15 docker exec -u "$CUSER" "$CNAME" bash -lc '
+    command -v tmux >/dev/null 2>&1 || exit 0
+    d=/persist/tmux; mkdir -p "$d" 2>/dev/null || exit 0
+    tmux list-sessions -F "#{session_name}" 2>/dev/null | while IFS= read -r s; do
+      c=$(tmux display-message -p -t "$s" "#{pane_current_path}" 2>/dev/null) || continue
+      case "$c" in /*) printf "%s\n" "$c" > "$d/$s.cwd";; esac
+    done
+  ' >/dev/null 2>&1 || true
+}
+
 final() {   # usage: final [fromhold]
   if [ "${1:-}" != fromhold ]; then   # kill leftovers of a cancelled hold step so nothing can hold the lock
     pkill -f 'terminal\.sh hold' 2>/dev/null || true
     pkill -f 'terminal\.sh save' 2>/dev/null || true
   fi
-  log "final: stopping container, then saving the final snapshot"
+  log "final: capturing terminal directories, stopping container, then saving the final snapshot"
+  snapshot_sessions
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
   if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
