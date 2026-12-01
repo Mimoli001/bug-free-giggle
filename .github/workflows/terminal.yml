@@ -40,6 +40,7 @@ jobs:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+      CF_TUNNEL_URL: ${{ vars.CF_TUNNEL_URL }}
       GIT_PAT: ${{ secrets.GIT_PAT }}
       GIT_NAME: ${{ vars.GIT_NAME }}
       GIT_EMAIL: ${{ vars.GIT_EMAIL }}
@@ -82,7 +83,7 @@ jobs:
           # The boot step deliberately sends the ephemeral URL to Telegram when Telegram is
           # configured, rather than printing it in public Actions logs. Also surface it here
           # in this step's summary, but only when HTTP basic auth protects the terminal.
-          url="$(grep -Eo 'https://[a-z0-9-]+\\.trycloudflare\\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
+          url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
           if [ -n "$url" ] && [ -n "$TTYD_PASS" ]; then
             echo "Protected terminal URL: $url"
             {
@@ -99,10 +100,18 @@ jobs:
               echo "Set the `TTYD_PASS` Actions secret to enable a protected link in this summary."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::warning::Terminal URL withheld: configure TTYD_PASS before publishing it in this public repository."
-          elif [ -n "$CF_TUNNEL_TOKEN" ]; then
+          elif [ -n "$CF_TUNNEL_URL" ] && [ -n "$TTYD_PASS" ]; then
+            echo "Protected terminal URL: $CF_TUNNEL_URL"
             {
               echo "### Web terminal"
-              echo "A named Cloudflare Tunnel is running. Its hostname is configured in Cloudflare; set a repository variable `CF_TUNNEL_URL` if you want it linked here."
+              echo "[Open the terminal]($CF_TUNNEL_URL)"
+              echo
+              echo "The named tunnel is protected by HTTP basic authentication."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$CF_TUNNEL_TOKEN" ]; then
+            {
+              echo "### Web terminal link unavailable"
+              echo "A named Cloudflare Tunnel is running, but no `CF_TUNNEL_URL` repository variable was supplied. Add its public hostname as `CF_TUNNEL_URL`; also configure `TTYD_PASS` before exposing the link."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exec bash .github/terminal/terminal.sh hold
