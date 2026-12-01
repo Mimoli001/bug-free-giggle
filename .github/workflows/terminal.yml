@@ -78,7 +78,33 @@ jobs:
       # `exec`: the script itself becomes the step's entry process, so GitHub's Cancel signal (SIGINT) reaches it directly.
       - name: Session (autosave loop; ends itself before the 6h cap)
         id: hold
-        run: exec bash .github/terminal/terminal.sh hold
+        run: |
+          # The boot step deliberately sends the ephemeral URL to Telegram when Telegram is
+          # configured, rather than printing it in public Actions logs. Also surface it here
+          # in this step's summary, but only when HTTP basic auth protects the terminal.
+          url="$(grep -Eo 'https://[a-z0-9-]+\\.trycloudflare\\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
+          if [ -n "$url" ] && [ -n "$TTYD_PASS" ]; then
+            {
+              echo "### Web terminal"
+              echo "[Open the terminal]($url)"
+              echo
+              echo "The terminal is protected by HTTP basic authentication."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Web terminal::A protected terminal link is available in this step's summary."
+          elif [ -n "$url" ]; then
+            {
+              echo "### Web terminal link withheld"
+              echo "A tunnel URL was created, but it is not shown here because `TTYD_PASS` is not configured and this repository is public. Anyone with the URL could access the shell."
+              echo "Set the `TTYD_PASS` Actions secret to enable a protected link in this summary."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Terminal URL withheld: configure TTYD_PASS before publishing it in this public repository."
+          elif [ -n "$CF_TUNNEL_TOKEN" ]; then
+            {
+              echo "### Web terminal"
+              echo "A named Cloudflare Tunnel is running. Its hostname is configured in Cloudflare; set a repository variable `CF_TUNNEL_URL` if you want it linked here."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exec bash .github/terminal/terminal.sh hold
 
             # GitHub force-kills everything 5 minutes after a Cancel; keep our own limit below that.
       - name: Final save
