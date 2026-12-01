@@ -9,11 +9,11 @@
 #   GIT_PAT           (optional) fine-grained PAT so `git push` works from inside the terminal
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
 #            (optional pins, default latest for each CLI).
-#            opencode (@opencode/cli) and 9router are NOT pinned: on every boot boot checks the
-#            npm registry and upgrades them whenever they are missing or behind the latest release.
-#            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) plus the
-#            GitHub CLI config (~/.config/gh) live in the state snapshot, so logins, provider keys
-#            and settings survive a reboot / a new run of this action.
+#            opencode (@opencode/cli) and 9router are NOT pinned: every boot compares the installed
+#            version with npm and upgrades when missing or behind.
+#            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
+#            GitHub CLI config (~/.config/gh) are part of the state snapshot, so logins, provider
+#            keys and settings survive a reboot / a new run of this action.
 name: terminal
 
 on:

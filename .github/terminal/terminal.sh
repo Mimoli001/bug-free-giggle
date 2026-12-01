@@ -79,7 +79,8 @@ restore() {
     rm -rf "$WORK/dl"
     [ "$ok" = 1 ] || { log "RESTORE FAILED: no snapshot could be restored (wrong STATE_PASSPHRASE?)"; echo "::error title=Restore failed::no snapshot could be restored — check STATE_PASSPHRASE"; exit 1; }
   fi
-  $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,claude,codex,qoder,ninerouter,gh}
+  $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,claude,codex,qoder}
+  $SUDO mkdir -p "$STATE_DIR/persist"/{9router,gh}   # tool configs live in the already-persisted /persist
   $SUDO chown -R 1000:1000 "$STATE_DIR"
   fingerprint > "$WORK/last.fp"
   $SUDO touch "$STATE_DIR.restored"      # saving is refused until this exists (never clobber a good snapshot)
@@ -195,40 +196,6 @@ build_client() {
   python3 "$here/build_client.py" "$d/node_modules" "$here/client.template.html" "$WORK/client.html"
 }
 
-install_gh_cli() {
-  # The Actions runner already ships `gh`; copying it into the container is instant and avoids
-  # another download. If it is absent, fetch the latest release on the host and copy the binary.
-  local host_gh bin v tmp asset
-  host_gh="$(command -v gh || true)"
-  if [ -n "$host_gh" ]; then
-    if ! docker cp "$host_gh" "$CNAME:/usr/local/bin/gh" >/dev/null 2>&1; then
-      log "WARNING: could not copy GitHub CLI into the container (config dir is still persisted)"
-      return 0
-    fi
-    docker exec "$CNAME" chmod 755 /usr/local/bin/gh >/dev/null 2>&1 || true
-    v=$(docker exec -u $CUSER "$CNAME" gh --version 2>/dev/null | head -1 || true)
-    echo "[terminal] gh version: ${v:-missing}"
-    return 0
-  fi
-  local hdr=()
-  [ -n "${GH_TOKEN:-}" ] && hdr=(-H "Authorization: Bearer $GH_TOKEN")
-  tmp="$WORK/gh-install"; rm -rf "$tmp"; mkdir -p "$tmp"
-  if curl -fsSL "${hdr[@]}" https://api.github.com/repos/cli/cli/releases/latest -o "$WORK/gh-release.json" 2>/dev/null \
-     && asset=$(python3 -c 'import json,sys; print(next(a["browser_download_url"] for a in json.load(open(sys.argv[1]))["assets"] if a["name"].endswith("_linux_amd64.tar.gz")))' "$WORK/gh-release.json" 2>/dev/null) \
-     && curl -fsSL "$asset" -o "$tmp/gh.tgz" \
-     && tar -xzf "$tmp/gh.tgz" -C "$tmp"; then
-    bin=$(find "$tmp" -path '*/bin/gh' -type f | head -1)
-    if [ -n "$bin" ] && docker cp "$bin" "$CNAME:/usr/local/bin/gh" >/dev/null 2>&1; then
-      docker exec "$CNAME" chmod 755 /usr/local/bin/gh >/dev/null 2>&1 || true
-      v=$(docker exec -u $CUSER "$CNAME" gh --version 2>/dev/null | head -1 || true)
-      echo "[terminal] gh version: ${v:-missing}"
-      return 0
-    fi
-  fi
-  log "WARNING: GitHub CLI install failed (its config dir is still persisted)"
-  return 0
-}
-
 install_ttyd() {
   # Static binary on purpose: the Ubuntu `ttyd` package also installs+starts a systemd service
   # (read-only, no -W) that grabs port 7681 and swallows all keyboard input.
@@ -263,8 +230,8 @@ boot() {
     -v "$STATE_DIR/claude:/home/$CUSER/.claude" \
     -v "$STATE_DIR/codex:/home/$CUSER/.codex" \
     -v "$STATE_DIR/qoder:/home/$CUSER/.qoder" \
-    -v "$STATE_DIR/ninerouter:/home/$CUSER/.9router" \
-    -v "$STATE_DIR/gh:/home/$CUSER/.config/gh" \
+    -v "$STATE_DIR/persist/9router:/home/$CUSER/.9router" \
+    -v "$STATE_DIR/persist/gh:/home/$CUSER/.config/gh" \
     -e CLAUDE_CONFIG_DIR=/home/$CUSER/.claude -e CODEX_HOME=/home/$CUSER/.codex \
     -e LANG=$LANG_ENV -e LC_ALL=$LANG_ENV -e COLORTERM=truecolor \
     -e HISTFILE=/persist/.bash_history -e PROMPT_COMMAND='history -a' \
@@ -285,37 +252,23 @@ boot() {
   # and sign-ins survive a reboot and a fresh run of this action.
   docker exec -u $CUSER $CNAME $sh '
     ensure_latest() {
-      bin=$1; pkg=$2; allow=$3; out=/tmp/$bin-update.log
-      installed=$("$bin" --version 2>/dev/null | head -1 || true)
-      have=$(printf "%s" "$installed" | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)
-      latest=$(npm view "$pkg" version 2>/dev/null | tail -1 || true)
-      if [ -n "$have" ] && [ -n "$latest" ] && [ "$have" = "$latest" ]; then
+      bin=$1; pkg=$2; allow=$3
+      have=$("$bin" --version 2>/dev/null | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)
+      want=$(npm view "$pkg" version 2>/dev/null | tail -1 || true)
+      [ -n "$want" ] || want=latest   # registry unreachable: still try a normal upgrade
+      if [ -n "$have" ] && [ "$have" = "$want" ]; then
         echo "[terminal] $bin is up to date ($have)"; return 0
       fi
-      [ -n "$latest" ] || latest=latest   # registry unreachable: still try a normal upgrade
-      echo "[terminal] $bin: installed=${have:-none}, latest=$latest -> installing"
-      if npm install -g --allow-scripts="$allow" "$pkg@$latest" >"$out" 2>&1; then
-        :
-      elif sudo env "PATH=$PATH" "HOME=$HOME" npm install -g --allow-scripts="$allow" "$pkg@$latest" >>"$out" 2>&1; then
-        :
-      else
-        echo "[terminal] WARNING: $bin install failed"; tail -5 "$out"; return 0
+      echo "[terminal] $bin: ${have:-not installed} -> $want"
+      if ! npm install -g --allow-scripts="$allow" "$pkg@$want" >/tmp/$bin-update.log 2>&1 \
+         && ! sudo env "PATH=$PATH" "HOME=$HOME" npm install -g --allow-scripts="$allow" "$pkg@$want" >>/tmp/$bin-update.log 2>&1; then
+        echo "[terminal] WARNING: $bin update failed"; tail -3 /tmp/$bin-update.log; return 0
       fi
-      v=$("$bin" --version 2>/dev/null | head -1 || true)
-      echo "[terminal] $bin version: ${v:-missing}"
+      echo "[terminal] $bin version: $("$bin" --version 2>/dev/null | head -1 || echo missing)"
     }
     ensure_latest opencode @opencode/cli @opencode/cli
     ensure_latest 9router 9router 9router
-    # ~/.9router/runtime/node_modules is regenerable and excluded from snapshots. If the version
-    # check above skipped npm, re-run the package postinstall so the runtime deps exist again.
-    if [ ! -d "$HOME/.9router/runtime/node_modules" ]; then
-      hook="$(npm root -g)/9router/hooks/postinstall.js"
-      [ -f "$hook" ] && node "$hook" >/dev/null 2>&1 || true
-    fi
   '
-  # GitHub CLI is installed in the container too; ~/.config/gh is bind-mounted from the state dir,
-  # so `gh auth login` / stored tokens and config survive every reboot.
-  install_gh_cli
   # Claude Code + Codex CLIs, latest by default (pin with CLAUDE_CODE_VERSION / CODEX_VERSION repo
   # variables). A failed install is logged but never blocks boot; the terminal does not depend on them.
   docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
