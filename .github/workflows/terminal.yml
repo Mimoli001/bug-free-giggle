@@ -8,12 +8,17 @@
 #   CF_TUNNEL_TOKEN   (optional) Cloudflare named-tunnel token -> fixed hostname, put Cloudflare Access in front
 #   GIT_PAT           (optional) fine-grained PAT so `git push` works from inside the terminal
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
-#            (optional pins, default latest for each CLI).
+#            (optional pins, default latest for each CLI). DESKTOP_IMAGE pins Selkies; optional
+#            DESKTOP_FRAMERATE and DESKTOP_VIDEO_BITRATE tune its software-encoded stream.
 #            opencode (@opencode/cli) and 9router are NOT pinned: every boot compares the installed
 #            version with npm and upgrades when missing or behind.
 #            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
 #            GitHub CLI config (~/.config/gh) are part of the state snapshot, so logins, provider
 #            keys and settings survive a reboot / a new run of this action.
+# Terminal restore is state-based: each slot keeps its cwd; slots actually running opencode reopen
+# an idle TUI there, and other slots reopen a shell. Prompts/running requests are never replayed.
+# /desktop is a token-protected Selkies LXQt session (WebSocket transport). Its home and /workspaces
+# persist, while microphone/webcam/sharing and private-network access are disabled by default.
 name: terminal
 
 on:
@@ -52,6 +57,9 @@ jobs:
       CLAUDE_CODE_VERSION: ${{ vars.CLAUDE_CODE_VERSION }}
       CODEX_VERSION: ${{ vars.CODEX_VERSION }}
       QODER_VERSION: ${{ vars.QODER_VERSION }}
+      DESKTOP_IMAGE: ${{ vars.DESKTOP_IMAGE }}
+      DESKTOP_FRAMERATE: ${{ vars.DESKTOP_FRAMERATE }}
+      DESKTOP_VIDEO_BITRATE: ${{ vars.DESKTOP_VIDEO_BITRATE }}
       TERM_SLOTS: ${{ vars.TERM_SLOTS }}
       CLONE: ${{ inputs.clone }}
     steps:
@@ -63,7 +71,7 @@ jobs:
           [ -n "$STATE_PASSPHRASE" ] || { echo "::error::STATE_PASSPHRASE secret is required"; exit 1; }
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Free disk space only if needed, then pull the Codespaces image in the background
+      - name: Free disk space only if needed, then pull container images in the background
         run: |
           avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
           if [ "$avail" -lt 30 ]; then
@@ -71,13 +79,20 @@ jobs:
           fi
           df -h / | sed 's/^/  /'
           (docker pull mcr.microsoft.com/devcontainers/universal:linux > /tmp/pull.log 2>&1; echo done >> /tmp/pull.log) &
+          desktop_image="${DESKTOP_IMAGE:-ghcr.io/selkies-project/selkies/desktop:2.2.1-ubuntu26.04}"
+          if [ -n "$TTYD_PASS" ]; then
+            (docker pull "$desktop_image" > /tmp/desktop-pull.log 2>&1; echo done >> /tmp/desktop-pull.log) &
+          else
+            echo done > /tmp/desktop-pull.log
+          fi
 
       - name: Restore state
         run: bash .github/terminal/terminal.sh restore
 
-      - name: Boot container, web terminal and tunnel
+      - name: Boot containers, web terminal, desktop and tunnel
         run: |
           while ! grep -qx done /tmp/pull.log; do sleep 3; done
+          while ! grep -qx done /tmp/desktop-pull.log; do sleep 3; done
           bash .github/terminal/terminal.sh boot
 
       # `exec`: the script itself becomes the step's entry process, so GitHub's Cancel signal (SIGINT) reaches it directly.

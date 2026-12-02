@@ -90,6 +90,7 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
   border-radius:2px;background:transparent;color:var(--muted);cursor:pointer;text-decoration:none;
   transition:background .13s,color .13s,border-color .13s}
 .ib:hover{background:#ffffff0b;color:var(--txt)}
+.ib[hidden]{display:none}
 .ib:active{background:#ffffff12}
 .ib.on{background:#fff;border-color:#fff;color:#000}
 .ib:disabled{opacity:.3;cursor:default;background:none;color:var(--muted);border-color:transparent}
@@ -268,11 +269,11 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
              stroke-linejoin="round"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5"/>
           <path d="M1.8 6h12.4"/><path d="M4.1 4.5h.1M6.1 4.5h.1" stroke-linecap="round"/></svg></a>
-      <a class="ib" id="bRemote" href="/remote/" target="_blank" rel="noopener"
-         title="Remote browser (server-side)" aria-label="Remote browser (server-side)">
+      <a class="ib" id="bDesktop" href="/desktop/connect" target="_blank" rel="noopener"
+         title="Remote Linux desktop" aria-label="Remote Linux desktop" hidden>
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
-             stroke-linejoin="round"><circle cx="8" cy="8" r="5.7"/>
-          <path d="M2.6 8h10.8M8 2.3c1.6 1.5 2.5 3.5 2.5 5.7S9.6 12.2 8 13.7C6.4 12.2 5.5 10.2 5.5 8S6.4 3.8 8 2.3z"/></svg></a>
+             stroke-linejoin="round"><rect x="1.6" y="2.2" width="12.8" height="9.2" rx="1.2"/>
+          <path d="M5.2 13.8h5.6M8 11.4v2.4" stroke-linecap="round"/></svg></a>
       <a class="ib" id="bFiles" href="/files/" target="_blank" rel="noopener"
          title="File explorer" aria-label="File explorer">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
@@ -1507,6 +1508,7 @@ async function loadInfo() {
     if (j) {
       fixed = !!j.fixed;
       liveUrl = typeof j.live === "string" ? j.live : "";
+      $("#bDesktop").hidden = !j.desktop;
     }
   } catch (e) {}
 }

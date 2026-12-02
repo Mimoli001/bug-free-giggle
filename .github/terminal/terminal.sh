@@ -17,8 +17,7 @@ TTYD_SLOT_BASE=7691                              # ttyd slot i listens on TTYD_S
 FILES_PORT=7703                                  # file explorer backend (loopback only, proxied at /files/)
 BROWSER_PORT=7704                                # local-address browser backend (loopback only, proxied at /browser/)
 LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside the dev container
-REMOTE_PORT=7706                                 # server-side Chrome browser backend (loopback only, proxied at /remote/)
-REMOTE_EGRESS_PORT=7707                          # loopback-only egress proxy used by the remote browser
+DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
@@ -194,6 +193,9 @@ save() {
     echo "::error title=Save refused::state was never restored (the restore step must run first)"
     return 1
   fi
+  # Capture cwd and the live foreground app before every disk snapshot, not only during final.
+  # This keeps the next boot faithful even when the latest usable snapshot is an autosave.
+  snapshot_sessions
   local rc=0
   set +e
   (
@@ -244,7 +246,8 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
-  local job="${JOB_START:-$(date +%s)}"
+  local job="${JOB_START:-$(date +%s)}" here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
   docker run -d --name $CNAME --init \
@@ -368,6 +371,16 @@ boot() {
   # user hook: put `npm i -g ...`, `pip install ...`, `sudo apt-get install ...` in /persist/bootstrap.sh
   docker exec -u $CUSER $CNAME $sh '[ -f /persist/bootstrap.sh ] && bash /persist/bootstrap.sh || true'
 
+  # Recreate only the tmux sessions that existed in the restored snapshot. A slot whose live
+  # foreground process was opencode gets a fresh, idle TUI in the same cwd; every other slot
+  # gets a shell. No prompt, session selection or unfinished request is replayed.
+  docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null
+  docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh
+  if ! docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
+      bash /tmp/terminal-tmux.sh restore "$TERM_SLOTS"; then
+    log "WARNING: tmux session restoration failed; terminals will still open with their saved directories"
+  fi
+
   # web terminal: nginx front (one URL, several terminals) -> one ttyd per slot -> tmux sessions
   install_ttyd
   install_nginx
@@ -375,8 +388,7 @@ boot() {
   # file explorer: dependency-free node server on loopback, running as the container user (UID 1000) so
   # uploaded files keep the right owner. nginx exposes it at /files behind the same password as the
   # terminal. If it fails to start the terminal is unaffected; only /files returns 502.
-  local here files_ok=0 node_bin=""
-  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local files_ok=0 node_bin=""
   node_bin="$(command -v node || true)"
   if [ -n "$node_bin" ] && command -v setpriv >/dev/null; then
     $SUDO rm -rf /tmp/terminal-files
@@ -451,38 +463,21 @@ boot() {
   fi
   if [ "$browser_ok" = 1 ]; then log "local browser is up at /browser"; else log "WARNING: local browser did not start (see $WORK/browser.log)"; fi
 
-  # remote browser: a completely separate server-side Chrome app.  Pages execute on this machine
-  # and only JPEG frames/input travel to the user's browser.  Its egress proxy rejects loopback,
-  # private and metadata addresses, so it cannot reach /browser/, /files or host services.
-  local remote_ok=0 remote_chrome=""
-  if [ -n "$node_bin" ] && command -v setpriv >/dev/null; then
-    $SUDO rm -rf /tmp/terminal-remote
-    $SUDO mkdir -p /tmp/terminal-remote
-    $SUDO cp "$here/remote-browser.js" /tmp/terminal-remote/remote-browser.js
-    $SUDO cp "$here/remote-cdp.js" /tmp/terminal-remote/remote-cdp.js
-    $SUDO cp "$here/remote.html" /tmp/terminal-remote/remote.html
-    $SUDO chmod -R a+rX /tmp/terminal-remote
-    $SUDO install -d -o 1000 -g 1000 -m 700 /tmp/terminal-remote/profile
-    remote_chrome="$(SUDO="$SUDO" bash "$here/remote-chrome.sh" "$WORK" 2>>"$WORK/remote-install.log" || true)"
-    if [ -n "$remote_chrome" ]; then
-      nohup $SUDO setpriv --reuid=1000 --regid=1000 --clear-groups "$node_bin" /tmp/terminal-remote/remote-browser.js \
-        --port "$REMOTE_PORT" --egress-port "$REMOTE_EGRESS_PORT" \
-        --html /tmp/terminal-remote/remote.html --chrome "$remote_chrome" \
-        --profile /tmp/terminal-remote/profile \
-        >"$WORK/remote.log" 2>&1 &
-      echo $! >"$WORK/remote.pid"
-      local remote_try=0
-      while [ "$remote_try" -lt 20 ]; do
-        if [ "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$REMOTE_PORT/remote/api/health" || true)" = 200 ]; then
-          remote_ok=1; break
-        fi
-        remote_try=$((remote_try + 1)); sleep 1
-      done
+  # Full LXQt desktop in an isolated Selkies container. It has its own token-authenticated
+  # WebSocket transport, persistent home and shared /workspaces. A desktop failure is deliberately
+  # non-fatal: the terminal, files, local browser and every other existing service still boot.
+  local desktop_ok=0
+  if [ -n "${TTYD_PASS:-}" ]; then
+    if bash "$here/desktop.sh" start; then
+      desktop_ok=1
     else
-      log "WARNING: no host Chrome is available for the remote browser (see $WORK/remote-install.log)"
+      log "WARNING: desktop did not start (see $WORK/desktop.log); continuing without it"
+      bash "$here/desktop.sh" disable-nginx
     fi
+  else
+    log "desktop is disabled: set TTYD_PASS so /desktop/connect cannot issue tokens publicly"
+    bash "$here/desktop.sh" disable-nginx
   fi
-  if [ "$remote_ok" = 1 ]; then log "remote browser is up at /remote"; else log "WARNING: remote browser did not start (see $WORK/remote.log)"; fi
 
   local client_ok=0
   if build_client; then client_ok=1; else
@@ -491,15 +486,14 @@ boot() {
   local cred="${TTYD_USER:-dev}:${TTYD_PASS:-}" auth=() cu=()
   if [ -n "${TTYD_PASS:-}" ]; then auth=(-c "$cred"); cu=(-u "$cred"); fi
 
-  # One ttyd per slot; slot 1 keeps the familiar "main" tmux session, extras are "main-2", "main-3"…
-  local i port sess tmuxcmd
+  # One ttyd per slot. attach only attaches to the session recreated during boot (or creates
+  # a plain shell for a new slot), so reconnecting a browser cannot launch a duplicate OpenCode.
+  local i port
   for i in $(seq 1 "$TERM_SLOTS"); do
     port=$((TTYD_SLOT_BASE + i - 1))
-    sess="main"; [ "$i" -gt 1 ] && sess="main-$i"
-    # Reopen in the directory captured before the previous run stopped (fallback: /workspaces).
-    tmuxcmd="c=\$(cat /persist/tmux/$sess.cwd 2>/dev/null || true); case \"\$c\" in /*) [ -d \"\$c\" ] || c=/workspaces;; *) c=/workspaces;; esac; tmux -u new -A -s $sess -c \"\$c\" \\; set -g status off \\; set -g set-clipboard on \\; set -g history-limit 50000 \\; set -g escape-time 10 || exec bash -l"
     nohup ttyd -W -i lo -p "$port" "${auth[@]}" \
-      docker exec -it -u $CUSER -w /workspaces -e TERM=xterm-256color $CNAME bash -lc "$tmuxcmd" \
+      docker exec -it -u $CUSER -w /workspaces -e HOME="/home/$CUSER" -e TERM=xterm-256color \
+      $CNAME bash /tmp/terminal-tmux.sh attach "$i" \
       >"$WORK/ttyd-$i.log" 2>&1 &
   done
 
@@ -549,25 +543,8 @@ NGX
       include $WORK/nginx-browser-common.conf;
     }
 NGX
-  # The remote browser is a separate app.  It deliberately stays behind the normal server-level
-  # Basic auth and streams MJPEG frames; it never proxies an external page into this origin.
-  cat > "$WORK/nginx-remote.conf" <<NGX
-    location = /remote { return 301 /remote/; }
-    location /remote/ {
-      proxy_pass http://127.0.0.1:$REMOTE_PORT;
-      proxy_http_version 1.1;
-      proxy_set_header Host \$host;
-      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-      proxy_set_header X-Forwarded-Host \$host;
-      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
-      proxy_request_buffering off;
-      proxy_buffering off;
-      proxy_max_temp_file_size 0;
-      client_max_body_size 2m;
-      proxy_read_timeout 86400s;
-      proxy_send_timeout 86400s;
-    }
-NGX
+  # desktop.sh wrote nginx-desktop.conf. /desktop/connect keeps the existing Basic auth and
+  # issues a fragment token; the token, rather than Basic auth on WebSocket upgrades, secures Selkies.
 
   if [ "$client_ok" = 1 ]; then
     # deadline = the job clock + safe session margin; the client freezes there and looks for
@@ -578,8 +555,10 @@ NGX
     # A quick tunnel's hostname changes every run; expose the public pointer only when basic auth
     # protects the shell (publish_live enforces the same rule, and a stale pointer must not be used).
     [ -n "${TTYD_PASS:-}" ] && live_url="https://raw.githubusercontent.com/$REPO/$LIVE_BRANCH/$LIVE_FILE"
-    printf '{"slots":%d,"deadline":%d,"job":%d,"fixed":%s,"live":"%s"}\n' \
-      "$TERM_SLOTS" "$(( job + SESSION_SECONDS ))" "$job" "$fixed" "$live_url" > "$WORK/info.json"
+    local desktop_enabled=false
+    [ "$desktop_ok" = 1 ] && desktop_enabled=true
+    printf '{"slots":%d,"deadline":%d,"job":%d,"fixed":%s,"live":"%s","desktop":%s}\n' \
+      "$TERM_SLOTS" "$(( job + SESSION_SECONDS ))" "$job" "$fixed" "$live_url" "$desktop_enabled" > "$WORK/info.json"
     : > "$WORK/nginx-slots.conf"
     for i in $(seq 1 "$TERM_SLOTS"); do
       port=$((TTYD_SLOT_BASE + i - 1))
@@ -657,7 +636,7 @@ $auth_srv
     }
     include $WORK/nginx-slots.conf;
     include $WORK/nginx-browser.conf;
-    include $WORK/nginx-remote.conf;
+    include $WORK/nginx-desktop.conf;
     # Absolute URLs inside a proxied app land here.  browser-server.js only accepts them when the
     # Referer names a /browser/p|s/<port>/ page and the browser session cookie is valid.
     location / {
@@ -705,7 +684,7 @@ $auth_srv
       proxy_send_timeout 300s;
     }
     include $WORK/nginx-browser.conf;
-    include $WORK/nginx-remote.conf;
+    include $WORK/nginx-desktop.conf;
     location = /ws {
       auth_basic off;                 # ttyd authenticates /ws itself with the AuthToken
       proxy_pass http://127.0.0.1:$TTYD_SLOT_BASE;
@@ -747,9 +726,9 @@ NGX
   fi
   if [ "$up" = 1 ]; then
     if [ "$client_ok" = 1 ]; then
-      log "web terminal is up: $slots_ok/$TERM_SLOTS slots, HTTP $code (auth: $([ -n "${TTYD_PASS:-}" ] && echo "on" || echo OFF), files: $([ "$files_ok" = 1 ] && echo "up at /files" || echo DOWN), browser: $([ "$browser_ok" = 1 ] && echo "up at /browser" || echo DOWN), remote: $([ "$remote_ok" = 1 ] && echo "up at /remote" || echo DOWN))"
+      log "web terminal is up: $slots_ok/$TERM_SLOTS slots, HTTP $code (auth: $([ -n "${TTYD_PASS:-}" ] && echo "on" || echo OFF), files: $([ "$files_ok" = 1 ] && echo "up at /files" || echo DOWN), browser: $([ "$browser_ok" = 1 ] && echo "up at /browser" || echo DOWN), desktop: $([ "$desktop_ok" = 1 ] && echo "up at /desktop" || echo DOWN))"
     else
-      log "web terminal is up (single-terminal fallback UI), HTTP $page (auth: $([ -n "${TTYD_PASS:-}" ] && echo "on" || echo OFF), files: $([ "$files_ok" = 1 ] && echo "up at /files" || echo DOWN), browser: $([ "$browser_ok" = 1 ] && echo "up at /browser" || echo DOWN), remote: $([ "$remote_ok" = 1 ] && echo "up at /remote" || echo DOWN))"
+      log "web terminal is up (single-terminal fallback UI), HTTP $page (auth: $([ -n "${TTYD_PASS:-}" ] && echo "on" || echo OFF), files: $([ "$files_ok" = 1 ] && echo "up at /files" || echo DOWN), browser: $([ "$browser_ok" = 1 ] && echo "up at /browser" || echo DOWN), desktop: $([ "$desktop_ok" = 1 ] && echo "up at /desktop" || echo DOWN))"
     fi
   else
     log "ERROR: web terminal is not healthy (page=$page app=$app_ok slots=$slots_ok/$TERM_SLOTS)"
@@ -790,18 +769,19 @@ NGX
 }
 
 # ---------------------------------------------------------------- final / hold
-# Remember each tmux session's current directory in /persist (snapshotted). Running processes
-# cannot cross a runner boundary, but reconnecting shells then start where the user left them.
+# Remember each slot's cwd and whether its live foreground process is OpenCode. Processes and
+# tmux servers cannot cross a runner boundary; boot recreates only that observed state and never
+# replays prompts or other terminal input. The helper keeps all nested tmux quoting out of ttyd.
 snapshot_sessions() {
+  local here
   [ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null || true)" = true ] || return 0
-  timeout 15 docker exec -u "$CUSER" "$CNAME" bash -lc '
-    command -v tmux >/dev/null 2>&1 || exit 0
-    d=/persist/tmux; mkdir -p "$d" 2>/dev/null || exit 0
-    tmux list-sessions -F "#{session_name}" 2>/dev/null | while IFS= read -r s; do
-      c=$(tmux display-message -p -t "$s" "#{pane_current_path}" 2>/dev/null) || continue
-      case "$c" in /*) printf "%s\n" "$c" > "$d/$s.cwd";; esac
-    done
-  ' >/dev/null 2>&1 || true
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if ! docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null 2>&1 \
+      || ! docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh >/dev/null 2>&1 \
+      || ! timeout 15 docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
+        bash /tmp/terminal-tmux.sh snapshot "$TERM_SLOTS"; then
+    log "WARNING: could not capture terminal session state; saving the remaining files anyway"
+  fi
 }
 
 final() {   # usage: final [fromhold]
@@ -809,8 +789,10 @@ final() {   # usage: final [fromhold]
     pkill -f 'terminal\.sh hold' 2>/dev/null || true
     pkill -f 'terminal\.sh save' 2>/dev/null || true
   fi
-  log "final: capturing terminal directories, stopping container, then saving the final snapshot"
+  log "final: capturing terminal cwd/app state, stopping container, then saving the final snapshot"
   snapshot_sessions
+  # Stop the desktop and remove its host firewall rules before the state archive is written.
+  bash "$(dirname "${BASH_SOURCE[0]}")/desktop.sh" stop >/dev/null 2>&1 || true
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
   if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
