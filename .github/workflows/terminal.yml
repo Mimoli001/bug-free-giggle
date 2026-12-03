@@ -5,7 +5,14 @@
 #                     If NOT set the terminal is open: anyone who knows the URL gets a shell. Keep the repo PRIVATE.
 #   TERM_SLOTS        (optional) how many terminals the UI can open, 1..12 (repo variable, default 6).
 #   TG_BOT_TOKEN, TG_CHAT_ID (optional) the terminal URL is sent to Telegram instead of being printed in the log
-#   CF_TUNNEL_TOKEN   (optional) Cloudflare named-tunnel token -> fixed hostname, put Cloudflare Access in front
+#   CF_API_TOKEN      (optional, recommended) Cloudflare API token. With CF_DOMAIN set, every run creates/reuses a
+#                     named tunnel and (re)writes the DNS record, so the terminal, /files, /browser and /desktop
+#                     are always reachable at https://<CF_SUBDOMAIN or "linux">.<CF_DOMAIN> (e.g. linux.mezd.ir).
+#                     Token permissions: Account>Cloudflare Tunnel>Edit, Zone>DNS>Edit, Zone>Zone>Read.
+#                     (A Global API Key also works if you additionally set the CF_EMAIL secret.)
+#   CF_DOMAIN         (secret OR repo variable) your zone, e.g. mezd.ir
+#   CF_SUBDOMAIN      (optional repo variable) default "linux"
+#   CF_TUNNEL_TOKEN   (optional, legacy) manually created named-tunnel token + CF_TUNNEL_URL variable
 #   GIT_PAT           (optional) fine-grained PAT so `git push` works from inside the terminal
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
 #            (optional pins, default latest for each CLI). DESKTOP_IMAGE pins Selkies; optional
@@ -49,6 +56,10 @@ jobs:
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      CF_EMAIL: ${{ secrets.CF_EMAIL }}
+      CF_DOMAIN: ${{ secrets.CF_DOMAIN || vars.CF_DOMAIN }}
+      CF_SUBDOMAIN: ${{ vars.CF_SUBDOMAIN }}
       CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
       CF_TUNNEL_URL: ${{ vars.CF_TUNNEL_URL }}
       GIT_PAT: ${{ secrets.GIT_PAT }}
@@ -99,44 +110,36 @@ jobs:
       - name: Session (autosave loop; ends itself before the 6h cap)
         id: hold
         run: |
-          # The boot step deliberately sends the ephemeral URL to Telegram when Telegram is
-          # configured, rather than printing it in public Actions logs. Also surface it here
-          # in this step's summary, but only when HTTP basic auth protects the terminal.
-          url=""
-          for _ in $(seq 1 30); do
-            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | head -n 1 || true)"
-            [ -n "$url" ] && break
-            sleep 2
-          done
-          if [ -n "$url" ] && [ -n "$TTYD_PASS" ]; then
+          # boot writes the final public URL (fixed Cloudflare domain, or a quick-tunnel fallback) to
+          # public-url. It is shown here only when HTTP basic auth (TTYD_PASS) protects the shell,
+          # because the summary of a public repository is public.
+          url="$(cat "$RUNNER_TEMP/state-work/public-url" 2>/dev/null || true)"
+          if [ -z "$url" ]; then
+            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | head -n 1 || true)"
+          fi
+          if [ -z "$url" ]; then
+            {
+              echo '### Web terminal: no link was created'
+              echo 'The tunnel did not come up. Open the "Boot containers, web terminal, desktop and tunnel" step and read the [cloudflare] / [terminal] lines.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Web terminal::No public URL was created; see the boot step log."
+          elif [ -n "$TTYD_PASS" ]; then
             echo "Protected terminal URL: $url"
             {
               echo "### Web terminal"
               echo "[Open the terminal]($url)"
               echo
-              echo "The terminal is protected by HTTP basic authentication."
+              echo "Protected by HTTP basic authentication (user: ${TTYD_USER:-dev})."
+              echo "Also available: $url/files/ , $url/browser/ , $url/desktop/"
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice title=Web terminal::A protected terminal link is available in this step's summary."
-          elif [ -n "$url" ]; then
+            echo "::notice title=Web terminal::The terminal link is in this step's summary."
+          else
             {
-              echo "### Web terminal link withheld"
-              echo "A tunnel URL was created, but it is not shown here because `TTYD_PASS` is not configured and this repository is public. Anyone with the URL could access the shell."
-              echo "Set the `TTYD_PASS` Actions secret to enable a protected link in this summary."
+              echo '### Web terminal link withheld'
+              echo 'A tunnel is running, but the link is not shown because the TTYD_PASS secret is not set and this repository is public: anyone with the URL would get a shell.'
+              echo 'Set the TTYD_PASS Actions secret (and re-run) to get a protected link here. If Telegram is configured, the link was sent there.'
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::warning::Terminal URL withheld: configure TTYD_PASS before publishing it in this public repository."
-          elif [ -n "$CF_TUNNEL_URL" ] && [ -n "$TTYD_PASS" ]; then
-            echo "Protected terminal URL: $CF_TUNNEL_URL"
-            {
-              echo "### Web terminal"
-              echo "[Open the terminal]($CF_TUNNEL_URL)"
-              echo
-              echo "The named tunnel is protected by HTTP basic authentication."
-            } >> "$GITHUB_STEP_SUMMARY"
-          elif [ -n "$CF_TUNNEL_TOKEN" ]; then
-            {
-              echo "### Web terminal link unavailable"
-              echo "A named Cloudflare Tunnel is running, but no `CF_TUNNEL_URL` repository variable was supplied. Add its public hostname as `CF_TUNNEL_URL`; also configure `TTYD_PASS` before exposing the link."
-            } >> "$GITHUB_STEP_SUMMARY"
           fi
           exec bash .github/terminal/terminal.sh hold
 
