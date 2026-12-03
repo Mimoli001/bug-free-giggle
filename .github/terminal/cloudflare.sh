@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Creates / reuses a Cloudflare named tunnel through the Cloudflare API and points
+# <CF_SUBDOMAIN>.<CF_DOMAIN> (default: linux.<domain>) at it. Idempotent: it runs on EVERY boot,
+# so a fresh runner always re-attaches the same hostname to the new session.
+#
+# Usage: bash cloudflare.sh provision
+# Inputs (env):
+#   CF_API_TOKEN  API token (Bearer)  - or, with CF_EMAIL set, the Global API Key
+#   CF_EMAIL      optional, only when CF_API_TOKEN is really a Global API Key
+#   CF_DOMAIN     zone, e.g. mezd.ir   (a full hostname such as linux.mezd.ir also works)
+#   CF_SUBDOMAIN  optional, default "linux"
+#   TTYD_PORT     local origin port that nginx listens on (default 7690)
+# Output files in $WORK: cf-named.token (tunnel run token, mode 600) and cf-named.host
+#
+# Token permissions (create at dash.cloudflare.com > My Profile > API Tokens > Custom token):
+#   Account · Cloudflare Tunnel · Edit
+#   Zone    · DNS               · Edit
+#   Zone    · Zone              · Read      (include the zone for your domain)
+set -euo pipefail
+
+WORK="${RUNNER_TEMP:-/tmp}/state-work"
+mkdir -p "$WORK"
+API="https://api.cloudflare.com/client/v4"
+ORIGIN_PORT="${TTYD_PORT:-7690}"
+log() { echo "[cloudflare] $*"; }
+die() { echo "::error title=Cloudflare setup::$*"; log "ERROR: $*"; exit 1; }
+
+[ "${1:-}" = provision ] || { echo "usage: cloudflare.sh provision" >&2; exit 2; }
+command -v jq >/dev/null   || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq; }
+
+# Secrets are often pasted with stray whitespace / newlines.
+clean() { printf %s "$1" | tr -d ' \t\r\n'; }
+TOKEN="$(clean "${CF_API_TOKEN:-}")"
+EMAIL="$(clean "${CF_EMAIL:-}")"
+[ -n "$TOKEN" ] || die "CF_API_TOKEN is empty"
+DOMAIN="$(clean "${CF_DOMAIN:-}" | tr 'A-Z' 'a-z')"
+DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"; DOMAIN="${DOMAIN%.}"
+[ -n "$DOMAIN" ] || die "CF_DOMAIN is empty"
+SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
+echo "::add-mask::$TOKEN"
+
+if [ -n "$EMAIL" ]; then AUTH=(-H "X-Auth-Email: $EMAIL" -H "X-Auth-Key: $TOKEN")
+else AUTH=(-H "Authorization: Bearer $TOKEN"); fi
+
+# cf METHOD PATH [curl args...]  -> JSON body on stdout; fails (with Cloudflare's message) on success:false
+cf() {
+  local method="$1" path="$2" out; shift 2
+  out=$(curl -sS -m 30 -X "$method" "$API$path" "${AUTH[@]}" -H 'Content-Type: application/json' "$@") \
+    || die "network error calling $method $path"
+  if [ "$(printf %s "$out" | jq -r '.success // false' 2>/dev/null)" != true ]; then
+    log "API $method $path failed: $(printf %s "$out" | jq -c '.errors // .' 2>/dev/null | head -c 400)"
+    return 1
+  fi
+  printf %s "$out"
+}
+
+# ---- 1. find the zone (walk up the labels so both mezd.ir and linux.mezd.ir work)
+ZONE_ID=""; ACCOUNT_ID=""; ZONE_NAME=""; cand="$DOMAIN"
+while [ "$(printf %s "$cand" | tr -cd . | wc -c)" -ge 1 ]; do
+  if r=$(cf GET "/zones?name=$cand&per_page=1"); then
+    ZONE_ID=$(printf %s "$r" | jq -r '.result[0].id // empty')
+    if [ -n "$ZONE_ID" ]; then
+      ACCOUNT_ID=$(printf %s "$r" | jq -r '.result[0].account.id // empty'); ZONE_NAME="$cand"; break
+    fi
+  else
+    die "cannot list zones: check that the token has Zone:Read and Zone:DNS:Edit for $DOMAIN"
+  fi
+  cand="${cand#*.}"
+done
+[ -n "$ZONE_ID" ] || die "zone for '$DOMAIN' not found in this Cloudflare account (is the domain added and active?)"
+[ -n "$ACCOUNT_ID" ] || die "could not read the account id of zone $ZONE_NAME"
+if [ "$DOMAIN" = "$ZONE_NAME" ]; then HOST="$SUB.$ZONE_NAME"; else HOST="$DOMAIN"; fi
+log "zone $ZONE_NAME found, hostname will be $HOST"
+
+# ---- 2. find or create the tunnel (remotely managed => ingress is set through the API)
+TNAME="gha-terminal-$(printf %s "$HOST" | tr . -)"
+TUNNEL_ID=""; TUNNEL_TOKEN=""
+r=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?name=$TNAME&is_deleted=false") \
+  || die "cannot list tunnels: the token needs 'Account · Cloudflare Tunnel · Edit'"
+TUNNEL_ID=$(printf %s "$r" | jq -r '.result[0].id // empty')
+if [ -z "$TUNNEL_ID" ]; then
+  r=$(cf POST "/accounts/$ACCOUNT_ID/cfd_tunnel" --data "$(jq -nc --arg n "$TNAME" '{name:$n,config_src:"cloudflare"}')") \
+    || die "cannot create the tunnel"
+  TUNNEL_ID=$(printf %s "$r" | jq -r '.result.id')
+  TUNNEL_TOKEN=$(printf %s "$r" | jq -r '.result.token // empty')
+  log "created tunnel $TNAME"
+else
+  log "reusing tunnel $TNAME"
+  # a crashed earlier run may still hold stale connectors; clear them so the new run takes over cleanly
+  cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/connections" >/dev/null 2>&1 || true
+fi
+if [ -z "$TUNNEL_TOKEN" ]; then
+  r=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token") || die "cannot read the tunnel token"
+  TUNNEL_TOKEN=$(printf %s "$r" | jq -r '.result')
+fi
+[ -n "$TUNNEL_TOKEN" ] && [ "$TUNNEL_TOKEN" != null ] || die "empty tunnel token returned by Cloudflare"
+echo "::add-mask::$TUNNEL_TOKEN"
+
+# ---- 3. ingress: the single hostname serves terminal, /files, /browser and /desktop (nginx routes by path)
+cfg=$(jq -nc --arg h "$HOST" --arg s "http://127.0.0.1:$ORIGIN_PORT" \
+  '{config:{ingress:[{hostname:$h,service:$s,originRequest:{}},{service:"http_status:404"}]}}')
+cf PUT "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" --data "$cfg" >/dev/null \
+  || die "cannot set the tunnel ingress"
+log "ingress set: $HOST -> http://127.0.0.1:$ORIGIN_PORT"
+
+# ---- 4. DNS: proxied CNAME  host -> <tunnel-id>.cfargotunnel.com
+TARGET="$TUNNEL_ID.cfargotunnel.com"
+r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$HOST&per_page=50") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
+have=""
+while IFS=$'\t' read -r rid rtype rcontent rproxied; do
+  [ -n "$rid" ] || continue
+  if [ "$rtype" = CNAME ] && [ -z "$have" ]; then
+    have=1
+    if [ "$rcontent" != "$TARGET" ] || [ "$rproxied" != true ]; then
+      cf PATCH "/zones/$ZONE_ID/dns_records/$rid" --data "$(jq -nc --arg c "$TARGET" '{content:$c,proxied:true}')" >/dev/null \
+        || die "cannot update the CNAME for $HOST"
+      log "DNS CNAME updated"
+    else log "DNS CNAME already correct"; fi
+  elif [ "$rtype" = A ] || [ "$rtype" = AAAA ] || [ "$rtype" = CNAME ]; then
+    # a CNAME cannot coexist with A/AAAA on the same name
+    cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the conflicting $rtype record on $HOST"
+    log "removed conflicting $rtype record on $HOST"
+  fi
+done < <(printf %s "$r" | jq -r '.result[] | [.id,.type,.content,(.proxied|tostring)] | @tsv')
+if [ -z "$have" ]; then
+  cf POST "/zones/$ZONE_ID/dns_records" \
+    --data "$(jq -nc --arg n "$HOST" --arg c "$TARGET" '{type:"CNAME",name:$n,content:$c,proxied:true,ttl:1,comment:"managed by terminal workflow"}')" >/dev/null \
+    || die "cannot create the CNAME for $HOST"
+  log "DNS CNAME created"
+fi
+
+umask 077
+printf %s "$TUNNEL_TOKEN" > "$WORK/cf-named.token"
+printf %s "$HOST" > "$WORK/cf-named.host"
+log "ready: https://$HOST"
