@@ -22,7 +22,8 @@ TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
 KEEP=3                                           # complete snapshots to keep (deeper fallback if the newest is damaged)
-CHUNK="${CHUNK:-900M}"                           # one uploaded/deleted chunk at a time; assets are limited to 2 GiB
+CHUNK="${CHUNK:-200M}"                           # bounded parallel uploads; release assets are limited to 2 GiB
+MAX_UPLOADS="${MAX_UPLOADS:-4}"                  # at most four 200 MiB chunks on disk/in flight
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
@@ -126,15 +127,41 @@ PY
 }
 
 _save_locked() (
-  local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status
-  T0=$(date +%s); ts=$T0
+  local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status pipeline_rc
+  T0=$(date +%s); ts="$(date +%s%N)$BASHPID"   # nanoseconds + PID: no same-second asset collisions
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
   fp=$(fingerprint)
   if [ -z "${FORCE_SAVE:-}" ] && [ -f "$WORK/last.fp" ] && [ "$fp" = "$(cat "$WORK/last.fp")" ]; then
     log "save check: no changes since the last snapshot — nothing to upload (OK)"; return 0
   fi
   rm -rf "$snap" "$out"; mkdir -p "$out" "$snap"
-  trap 'rm -rf "$snap" "$out"' EXIT           # failed uploads must not fill the runner on the next retry
+  cleanup_save() {
+    local worker pid waited
+    # Detached uploaders must not outlive this save. Normally no active worker remains here; on
+    # cancellation or a failed wait, stop the child process first, then its timeout/gh worker.
+    if find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; then
+      for worker in "$OUT"/state-*.worker; do
+        [ -f "$worker" ] || continue
+        pid=$(cat "$worker" 2>/dev/null || true)
+        case "$pid" in ''|*[!0-9]*) continue;; esac
+        pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+      done
+      for waited in $(seq 1 10); do
+        find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q . || break
+        sleep 1
+      done
+      for worker in "$OUT"/state-*.worker; do
+        [ -f "$worker" ] || continue
+        pid=$(cat "$worker" 2>/dev/null || true)
+        case "$pid" in ''|*[!0-9]*) continue;; esac
+        pkill -KILL -P "$pid" 2>/dev/null || true
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+    fi
+    rm -rf "$snap" "$out"
+  }
+  trap cleanup_save EXIT                 # failed uploads must not fill the runner or outlive final
   avail=$(df --output=avail -k "$WORK" | tail -1 | tr -dc 0-9)
   if [ "$avail" -lt 3145728 ]; then
     log "SAVE FAILED: less than 3 GiB remains on the runner; refusing to create snapshot temporaries"
@@ -156,18 +183,38 @@ _save_locked() (
   : > "$out/state-$ts.done"; : > "$out/state-$ts.sizes"
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   split_filter="bash $(printf '%q' "$here/state-upload-chunk.sh")"
-  export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT
+  export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT MAX_UPLOADS
 
   # Stream the original tree directly: no second full-state copy and no complete compressed output.
-  # split uploads one <=900 MiB chunk and deletes it before opening the next. The optional tar
-  # status 1 only means a live file changed while being read, which the next autosave will refresh.
+  # At most four 200 MiB chunks upload in parallel and are deleted as each finishes. Compression
+  # level 1 keeps final saves within the cancellation window; zstd still handles the long zero runs.
+  # Optional tar status 1 means a live file changed while being read; the next autosave refreshes it.
+  set +e
   {
     $SUDO tar -C "$STATE_DIR" "${ex[@]}" -cf - . || { tar_status=$?; [ "$tar_status" -eq 1 ] || exit "$tar_status"; }
     # Only backup files are appended: no staging directory entries and no filename transforms.
     $SUDO find "$snap" -type f -printf '%P\0' \
       | $SUDO tar --null --verbatim-files-from -C "$snap" --files-from=- -cf -
-  } | zstd -T0 -3 -q | enc \
+  } | zstd -T0 -1 -q | enc \
     | ( cd "$out" && split -b "$CHUNK" -d -a 3 --filter="$split_filter" - "state-$ts.enc." )
+  pipeline_rc=$?
+  set -e
+
+  # The filter returns after starting each upload. Wait for every worker, then reject the whole
+  # snapshot if any failed. The .done manifest is published only after all chunks are confirmed.
+  local upload_wait=$(( UPLOAD_TIMEOUT + 30 ))
+  while find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; do
+    if [ "$upload_wait" -le 0 ]; then
+      log "save upload: workers exceeded ${UPLOAD_TIMEOUT}s; stopping the remaining uploads"
+      return 1
+    fi
+    sleep 1
+    upload_wait=$(( upload_wait - 1 ))
+  done
+  if [ "$pipeline_rc" -ne 0 ] || find "$OUT" -maxdepth 1 -name 'state-*.failed' -print -quit | grep -q .; then
+    log "save upload: the stream or at least one chunk failed; the new snapshot will not be marked complete"
+    return 1
+  fi
   timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
 
   # Verify every streamed chunk and the manifest, not only the files that remain locally.
@@ -189,6 +236,37 @@ _save_locked() (
   size=$(numfmt --to=iec-i --suffix=B "$size")
   log "SAVE SUCCESS: snapshot $ts streamed and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
 )
+
+# Kill a complete save process group and wait until it is gone. Background uploaders inherit the
+# group, so no stale gh process can overwrite chunks while a later save is being verified.
+terminate_group() {
+  local pgid="$1" waited=0
+  case "$pgid" in ''|*[!0-9]*) return 0;; esac
+  [ "$pgid" -gt 1 ] || return 0
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  while kill -0 -- "-$pgid" 2>/dev/null; do
+    if [ "$waited" -ge 15 ]; then kill -KILL -- "-$pgid" 2>/dev/null || true; break; fi
+    sleep 1; waited=$((waited + 1))
+  done
+}
+
+stop_process_groups() {
+  local pattern="$1" pid pgid groups="" alive=0 waited=0
+  for pid in $(pgrep -f "$pattern" || true); do
+    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+    case "$pgid" in ''|*[!0-9]*) continue;; esac
+    [ "$pgid" -gt 1 ] || continue
+    case " $groups " in *" $pgid "*) ;; *) groups="$groups $pgid";; esac
+  done
+  for pgid in $groups; do kill -TERM -- "-$pgid" 2>/dev/null || true; done
+  while [ "$waited" -lt 15 ]; do
+    alive=0
+    for pgid in $groups; do kill -0 -- "-$pgid" 2>/dev/null && alive=1 || true; done
+    [ "$alive" = 1 ] || return 0
+    sleep 1; waited=$((waited + 1))
+  done
+  for pgid in $groups; do kill -KILL -- "-$pgid" 2>/dev/null || true; done
+}
 
 # Lock = a directory owned by a PID. No file descriptors involved, so no child process can ever keep it
 # alive by accident, and a lock whose owner is dead is simply taken over.
@@ -802,10 +880,12 @@ snapshot_sessions() {
 }
 
 final() {   # usage: final [fromhold]
-  if [ "${1:-}" != fromhold ]; then   # kill leftovers of a cancelled hold step so nothing can hold the lock
-    pkill -f 'terminal\.sh hold' 2>/dev/null || true
-    pkill -f 'terminal\.sh save' 2>/dev/null || true
+  if [ "${1:-}" != fromhold ]; then   # kill and reap cancelled hold/save groups before final verification
+    stop_process_groups 'terminal\.sh (hold|save)'
   fi
+  # A killed parent cannot run its own EXIT trap. Remove stale artifacts only after every old
+  # worker has stopped, so no marker or uploader can race the new final save.
+  rm -rf "$WORK"/out.* "$WORK"/snap.*
   log "final: capturing terminal cwd/app state, stopping container, then saving the final snapshot"
   snapshot_sessions
   # Stop the desktop and remove its host firewall rules before the state archive is written.
@@ -827,7 +907,7 @@ hold() {
   last=$(date +%s)
   # Cancel => SIGINT/SIGTERM straight to this process (the workflow uses `exec`): leave quickly,
   # the always() "final" step does the save.
-  trap 'stop=1; [ -n "$spid" ] && kill -TERM -- "-$spid" 2>/dev/null || true' INT TERM
+  trap 'stop=1; [ -n "$spid" ] && terminate_group "$spid" || true' INT TERM
   log "session open for $(( (deadline - $(date +%s)) / 60 )) more minutes (until $(date -u -d "@$deadline" +%H:%M) UTC)"
   while [ "$stop" = 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
     sleep 5 & wait $! || true
