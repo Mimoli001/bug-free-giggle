@@ -121,7 +121,7 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
 .fsrow button:hover{background:#fff;color:#000}
 
 /* ---------------------------------------------------------------- hud */
-/* Tiny, dim overlay in the bottom-right corner. Off by default except for the session timer. */
+/* Tiny, dim overlay in the bottom-right corner. Timer and system stats are on by default. */
 #hud{position:fixed;right:10px;bottom:calc(8px + env(safe-area-inset-bottom));z-index:20;
   display:flex;flex-direction:column;align-items:flex-end;gap:1px;pointer-events:none;
   font-size:10.5px;line-height:1.35;color:rgba(255,255,255,.38);text-align:right;
@@ -433,7 +433,7 @@ let touched = [];                                // most recently focused slots 
 
 /* ---------------------------------------------------------------- hud state */
 const HUD_KEY = "term.hud.v1";
-const hud = { time: true, stats: false };        // defaults: timer on, stats off
+const hud = { time: true, stats: true };         // defaults: timer and system stats on
 let deadline = 0, clockSkew = 0, statsTimer = 0, statsBusy = false;
 let jobStart = 0, fixed = false, liveUrl = "";   // session identity and next-run discovery
 let frozen = false, frozenJob = 0, frozenDeadline = 0;

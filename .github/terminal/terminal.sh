@@ -22,7 +22,7 @@ TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
 KEEP=3                                           # complete snapshots to keep (deeper fallback if the newest is damaged)
-CHUNK=1900M                                      # release assets are limited to 2 GiB
+CHUNK="${CHUNK:-900M}"                           # one uploaded/deleted chunk at a time; assets are limited to 2 GiB
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
@@ -95,7 +95,7 @@ restore() {
       if gh release download "$TAG" -R "$REPO" -D "$WORK/dl" --pattern "state-$ts.enc.*" \
          && gh release download "$TAG" -R "$REPO" -D "$WORK/dl" --pattern "state-$ts.done" \
          && ( cd "$WORK/dl" && sha256sum -c "state-$ts.done" ) \
-         && cat "$WORK"/dl/state-"$ts".enc.* | dec | zstd -d | $SUDO tar -x -C "$STATE_DIR"; then
+         && cat "$WORK"/dl/state-"$ts".enc.* | dec | zstd -d | $SUDO tar --ignore-zeros -x -C "$STATE_DIR"; then
         ok=1; log "RESTORE SUCCESS: snapshot $ts restored (sha256 verified)"; break
       fi
       log "restore: snapshot $ts failed — trying older"
@@ -125,8 +125,8 @@ PY
   $SUDO chown -R "$(id -u):$(id -g)" "$dst"* || true
 }
 
-_save_locked() {
-  local T0 ts snap out fp x a t keep_ts have want missing nchunks size
+_save_locked() (
+  local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status
   T0=$(date +%s); ts=$T0
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
   fp=$(fingerprint)
@@ -134,44 +134,61 @@ _save_locked() {
     log "save check: no changes since the last snapshot — nothing to upload (OK)"; return 0
   fi
   rm -rf "$snap" "$out"; mkdir -p "$out" "$snap"
+  trap 'rm -rf "$snap" "$out"' EXIT           # failed uploads must not fill the runner on the next retry
+  avail=$(df --output=avail -k "$WORK" | tail -1 | tr -dc 0-9)
+  if [ "$avail" -lt 3145728 ]; then
+    log "SAVE FAILED: less than 3 GiB remains on the runner; refusing to create snapshot temporaries"
+    return 1
+  fi
+
+  # SQLite files are the only staged data. They are appended as a second tar stream below, so the
+  # main tree excludes live databases without renaming backups or changing directory metadata.
   local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='.save-now')
   for x in $STATE_EXCLUDES; do ex+=(--exclude="$x"); done
-  # 1) everything except live SQLite files (tar exit 1 = a file changed while reading: acceptable)
-  $SUDO tar -C "$STATE_DIR" "${ex[@]}" -cf - . | tar -C "$snap" -xf - || [ $? -eq 1 ]
-  # 2) SQLite files (opencode sessions) through the online-backup API
   while IFS= read -r -d '' db; do
     local rel="${db#"$STATE_DIR"/}"; mkdir -p "$snap/$(dirname "$rel")"
     sqlite_backup "$db" "$snap/$rel"
   done < <($SUDO find "$STATE_DIR" -type f -name '*.db' -print0)
-  log "staged $(du -sh "$snap" | cut -f1) in $(( $(date +%s) - T0 ))s"
-  # 3) tar -> zstd -> AES-256 -> <2 GiB chunks
-  tar -C "$snap" -cf - . | zstd -T0 -3 -q | enc | split -b "$CHUNK" -d -a 3 - "$out/state-$ts.enc."
-  ( cd "$out" && sha256sum state-"$ts".enc.* > "state-$ts.done" )
-  log "packed $(du -ch "$out"/state-"$ts".enc.* | tail -1 | cut -f1) in $(( $(date +%s) - T0 ))s"
-  # 4) chunks first, the .done marker last => a half-uploaded snapshot is never used
+
   gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
     gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
       --notes "Auto-managed encrypted snapshots. Do not edit." --latest=false >/dev/null
-  timeout --foreground "$UPLOAD_TIMEOUT" gh release upload "$TAG" -R "$REPO" --clobber "$out"/state-"$ts".enc.*
+  : > "$out/state-$ts.done"; : > "$out/state-$ts.sizes"
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  split_filter="bash $(printf '%q' "$here/state-upload-chunk.sh")"
+  export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT
+
+  # Stream the original tree directly: no second full-state copy and no complete compressed output.
+  # split uploads one <=900 MiB chunk and deletes it before opening the next. The optional tar
+  # status 1 only means a live file changed while being read, which the next autosave will refresh.
+  {
+    $SUDO tar -C "$STATE_DIR" "${ex[@]}" -cf - . || { tar_status=$?; [ "$tar_status" -eq 1 ] || exit "$tar_status"; }
+    # Only backup files are appended: no staging directory entries and no filename transforms.
+    $SUDO find "$snap" -type f -printf '%P\0' \
+      | $SUDO tar --null --verbatim-files-from -C "$snap" --files-from=- -cf -
+  } | zstd -T0 -3 -q | enc \
+    | ( cd "$out" && split -b "$CHUNK" -d -a 3 --filter="$split_filter" - "state-$ts.enc." )
   timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
-  # 5) verify every uploaded asset really exists in the release before calling it a success
+
+  # Verify every streamed chunk and the manifest, not only the files that remain locally.
   have=$(assets)
-  for a in "$out"/state-"$ts".*; do
-    want=$(basename "$a")
+  for want in "state-$ts.done" $(awk '{print $2}' "$out/state-$ts.done"); do
     echo "$have" | grep -qx "$want" || { log "save verify: asset $want is missing after upload"; missing=1; }
   done
   [ "${missing:-0}" = 0 ] || return 1
   echo "$fp" > "$WORK/last.fp"     # only after a verified upload, so a failure is retried on the next autosave
-  # 6) retention: keep the newest $KEEP complete snapshots
+
+  # Retention: keep the newest $KEEP complete snapshots.
   keep_ts=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort -rn | head -n "$KEEP")
   for a in $(assets); do
     t=$(echo "$a" | sed -n 's/^state-\([0-9]\+\)\..*/\1/p')
     echo "$keep_ts" | grep -qx "$t" || timeout --foreground 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y || true
   done
-  nchunks=$(ls "$out"/state-"$ts".enc.* | wc -l | tr -d ' '); size=$(du -ch "$out"/state-"$ts".enc.* | tail -1 | cut -f1)
-  rm -rf "$out" "$snap"
-  log "SAVE SUCCESS: snapshot $ts uploaded and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
-}
+  nchunks=$(wc -l < "$out/state-$ts.done" | tr -d ' ')
+  size=$(awk '{s += $1} END {printf "%.0f", s}' "$out/state-$ts.sizes")
+  size=$(numfmt --to=iec-i --suffix=B "$size")
+  log "SAVE SUCCESS: snapshot $ts streamed and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
+)
 
 # Lock = a directory owned by a PID. No file descriptors involved, so no child process can ever keep it
 # alive by accident, and a lock whose owner is dead is simply taken over.
