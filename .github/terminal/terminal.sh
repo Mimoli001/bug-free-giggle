@@ -574,6 +574,24 @@ boot() {
     bash "$here/desktop.sh" disable-nginx
   fi
 
+  # Fixed Cloudflare hostname: with CF_API_TOKEN + CF_DOMAIN the tunnel, its ingress and the DNS record
+  # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>) are created/refreshed through the Cloudflare API on EVERY boot, so each
+  # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
+  local named_token="" named_url=""
+  rm -f "$WORK/public-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
+  if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
+    if TTYD_PORT="$TTYD_PORT" bash "$here/cloudflare.sh" provision; then
+      named_token="$(cat "$WORK/cf-named.token")"; named_url="https://$(cat "$WORK/cf-named.host")"
+    else
+      log "WARNING: Cloudflare API setup failed (see the error above) - falling back to another tunnel type"
+    fi
+  elif [ -n "${CF_API_TOKEN:-}" ] || [ -n "${CF_DOMAIN:-}" ]; then
+    log "WARNING: both CF_API_TOKEN and CF_DOMAIN are required for the fixed domain; only one is set"
+  fi
+  if [ -z "$named_token" ] && [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+    named_token="$CF_TUNNEL_TOKEN"; named_url="${CF_TUNNEL_URL:-}"
+  fi
+
   local client_ok=0
   if build_client; then client_ok=1; else
     log "WARNING: custom client build failed — falling back to the stock ttyd UI (single terminal)"
@@ -646,7 +664,7 @@ NGX
     # the next run. `job` identifies this run, `fixed` means the URL survives (named tunnel)
     # and `live` is the CORS-readable pointer used when a quick tunnel gets a new hostname.
     local fixed=false live_url=""
-    [ -n "${CF_TUNNEL_TOKEN:-}" ] && fixed=true
+    [ -n "$named_token" ] && fixed=true
     # A quick tunnel's hostname changes every run; expose the public pointer only when basic auth
     # protects the shell (publish_live enforces the same rule, and a stale pointer must not be used).
     [ -n "${TTYD_PASS:-}" ] && live_url="https://raw.githubusercontent.com/$REPO/$LIVE_BRANCH/$LIVE_FILE"
@@ -834,32 +852,73 @@ NGX
   fi
   # tunnel
   if ! command -v cloudflared >/dev/null; then
-    curl -fsSL -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+    curl -fsSL --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
     $SUDO dpkg -i "$WORK/cf.deb" >/dev/null
   fi
-  if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
-    nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" >"$WORK/cf.log" 2>&1 &
-    log "named tunnel started (use your fixed hostname)"
-    if [ "$client_ok" = 1 ] && [ -n "${CF_TUNNEL_URL:-}" ]; then
-      publish_live "$CF_TUNNEL_URL" "$job" || log "warning: could not publish the live session pointer"
-    fi
-  else
-    nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$TTYD_PORT" >"$WORK/cf.log" 2>&1 &
-    local url=""
-    for _ in $(seq 40); do
-      url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | head -1 || true)
-      [ -n "$url" ] && break; sleep 2
+  local url="" up=0 attempt
+  if [ -n "$named_token" ]; then
+    # named tunnel: fixed hostname. TUNNEL_TOKEN via env keeps the token out of the process list.
+    for attempt in 1 2 3; do
+      : > "$WORK/cf.log"
+      TUNNEL_TOKEN="$named_token" nohup cloudflared tunnel --no-autoupdate --protocol http2 run >"$WORK/cf.log" 2>&1 &
+      CF_PID=$!
+      for _ in $(seq 30); do
+        grep -q 'Registered tunnel connection' "$WORK/cf.log" 2>/dev/null && { up=1; break; }
+        kill -0 "$CF_PID" 2>/dev/null || break
+        sleep 2
+      done
+      [ "$up" = 1 ] && break
+      log "named tunnel did not register (attempt $attempt/3):"; tail -n 8 "$WORK/cf.log" | sed 's/^/  /' || true
+      kill "$CF_PID" 2>/dev/null || true; sleep 2
     done
-    if [ "$client_ok" = 1 ] && [ -n "$url" ]; then
-      publish_live "$url" "$job" || log "warning: could not publish the live session pointer"
-    fi
-    if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
-      notify "Terminal ready: ${url:-<URL not ready, see Actions log>}"
-      log "terminal URL sent to Telegram (not printed here)"
+    if [ "$up" = 1 ]; then
+      url="$named_url"
+      log "named tunnel connected"
+      if [ -n "$url" ]; then
+        # informational reachability probe through Cloudflare's edge (DNS can take a few seconds)
+        for _ in $(seq 20); do
+          code=$(curl -s -o /dev/null -m 8 -w '%{http_code}' "$url/healthz" || true)
+          case "$code" in 2??|401|403) log "public check OK: $url (HTTP $code)"; break;; esac
+          sleep 3
+        done
+      fi
     else
-      log "terminal URL: ${url:-<not ready, see cf.log>}"
-      echo "### Terminal: ${url:-pending}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+      log "WARNING: named tunnel could not connect; falling back to a quick tunnel"
     fi
+  fi
+  if [ "$up" != 1 ]; then
+    # quick tunnel (random *.trycloudflare.com). The API host api.trycloudflare.com also shows up in the
+    # log on errors, so it must never be mistaken for the tunnel URL.
+    for attempt in 1 2 3; do
+      : > "$WORK/cf.log"
+      nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$TTYD_PORT" >"$WORK/cf.log" 2>&1 &
+      CF_PID=$!
+      for _ in $(seq 30); do
+        url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cf.log" | grep -v '^https://api\.' | head -1 || true)
+        [ -n "$url" ] && break
+        kill -0 "$CF_PID" 2>/dev/null || break
+        sleep 2
+      done
+      [ -n "$url" ] && break
+      log "quick tunnel attempt $attempt/3 produced no URL:"; tail -n 5 "$WORK/cf.log" | sed 's/^/  /' || true
+      kill "$CF_PID" 2>/dev/null || true; sleep 3
+    done
+  fi
+  if [ "$client_ok" = 1 ] && [ -n "$url" ]; then
+    publish_live "$url" "$job" || log "warning: could not publish the live session pointer"
+  fi
+  if [ -n "$url" ]; then
+    printf %s "$url" > "$WORK/public-url"
+  else
+    log "ERROR: no public URL could be created (see $WORK/cf.log)"
+  fi
+  if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+    notify "Terminal ready: ${url:-<URL not ready, see Actions log>}"
+    log "terminal URL sent to Telegram"
+  elif [ -n "$named_token" ] && [ "$up" = 1 ]; then
+    log "terminal URL: $url (fixed address)"
+  else
+    log "terminal URL: ${url:-<not ready, see cf.log>}"
   fi
 }
 
