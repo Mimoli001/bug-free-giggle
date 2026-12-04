@@ -855,7 +855,8 @@ NGX
     curl -fsSL --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
     $SUDO dpkg -i "$WORK/cf.deb" >/dev/null
   fi
-  local url="" up=0 attempt
+  local url="" up=0 attempt quick_url="" qurl=""
+  rm -f "$WORK/quick-url"
   if [ -n "$named_token" ]; then
     # named tunnel: fixed hostname. TUNNEL_TOKEN via env keeps the token out of the process list.
     for attempt in 1 2 3; do
@@ -886,21 +887,36 @@ NGX
       log "WARNING: named tunnel could not connect; falling back to a quick tunnel"
     fi
   fi
-  if [ "$up" != 1 ]; then
-    # quick tunnel (random *.trycloudflare.com). The API host api.trycloudflare.com also shows up in the
-    # log on errors, so it must never be mistaken for the tunnel URL.
-    for attempt in 1 2 3; do
-      : > "$WORK/cf.log"
-      nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$TTYD_PORT" >"$WORK/cf.log" 2>&1 &
+  # Quick tunnel (random *.trycloudflare.com): it is the fallback when the fixed domain is down,
+  # and an EXTRA temporary address alongside the fixed domain when that one is already connected.
+  # The API host api.trycloudflare.com also shows up in the log on errors, so it must never be
+  # mistaken for the tunnel URL.
+  if [ "$up" != 1 ] || [ -n "$named_token" ]; then
+    local quick_log="$WORK/cf.log" quick_tries=3
+    if [ "$up" = 1 ]; then quick_log="$WORK/cf-quick.log"; quick_tries=1; fi
+    for attempt in $(seq 1 "$quick_tries"); do
+      : > "$quick_log"
+      nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$TTYD_PORT" >"$quick_log" 2>&1 &
       CF_PID=$!
+      qurl=""
       for _ in $(seq 30); do
-        url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cf.log" | grep -v '^https://api\.' | head -1 || true)
-        [ -n "$url" ] && break
+        qurl=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$quick_log" | grep -v '^https://api\.' | head -1 || true)
+        [ -n "$qurl" ] && break
         kill -0 "$CF_PID" 2>/dev/null || break
         sleep 2
       done
-      [ -n "$url" ] && break
-      log "quick tunnel attempt $attempt/3 produced no URL:"; tail -n 5 "$WORK/cf.log" | sed 's/^/  /' || true
+      if [ -n "$qurl" ]; then
+        if [ "$up" = 1 ]; then
+          quick_url="$qurl"
+          printf %s "$quick_url" > "$WORK/quick-url"
+          log "temporary quick tunnel is also up: $quick_url"
+        else
+          url="$qurl"
+        fi
+        break
+      fi
+      [ "$up" = 1 ] && { log "quick tunnel gave no extra temporary URL (fixed domain stays up)"; break; }
+      log "quick tunnel attempt $attempt/$quick_tries produced no URL:"; tail -n 5 "$quick_log" | sed 's/^/  /' || true
       kill "$CF_PID" 2>/dev/null || true; sleep 3
     done
   fi

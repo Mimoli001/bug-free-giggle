@@ -110,10 +110,11 @@ jobs:
       - name: Session (autosave loop; ends itself before the 6h cap)
         id: hold
         run: |
-          # boot writes the final public URL (fixed Cloudflare domain, or a quick-tunnel fallback) to
-          # public-url. It is shown here only when HTTP basic auth (TTYD_PASS) protects the shell,
-          # because the summary of a public repository is public.
+          # boot writes the fixed Cloudflare domain to public-url and, when a temporary quick tunnel
+          # also comes up, its address to quick-url. They are shown here only when HTTP basic auth
+          # (TTYD_PASS) protects the shell, because the summary of a public repository is public.
           url="$(cat "$RUNNER_TEMP/state-work/public-url" 2>/dev/null || true)"
+          quick="$(cat "$RUNNER_TEMP/state-work/quick-url" 2>/dev/null || true)"
           if [ -z "$url" ]; then
             url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | head -n 1 || true)"
           fi
@@ -125,12 +126,17 @@ jobs:
             echo "::error title=Web terminal::No public URL was created; see the boot step log."
           elif [ -n "$TTYD_PASS" ]; then
             echo "Protected terminal URL: $url"
+            [ -n "$quick" ] && [ "$quick" != "$url" ] && echo "Temporary terminal URL: $quick"
             {
               echo "### Web terminal"
-              echo "[Open the terminal]($url)"
+              echo "[Open the terminal]($url) — fixed address"
               echo
               echo "Protected by HTTP basic authentication (user: ${TTYD_USER:-dev})."
               echo "Also available: $url/files/ , $url/browser/ , $url/desktop/"
+              if [ -n "$quick" ] && [ "$quick" != "$url" ]; then
+                echo
+                echo "Temporary address is also connected: [Open the temporary terminal]($quick)"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::notice title=Web terminal::The terminal link is in this step's summary."
           else
