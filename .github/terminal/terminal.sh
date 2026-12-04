@@ -104,7 +104,7 @@ restore() {
     rm -rf "$WORK/dl"
     [ "$ok" = 1 ] || { log "RESTORE FAILED: no snapshot could be restored (wrong STATE_PASSPHRASE?)"; echo "::error title=Restore failed::no snapshot could be restored — check STATE_PASSPHRASE"; exit 1; }
   fi
-  $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,claude,codex,qoder}
+  $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,opentunnel,claude,codex,qoder}
   $SUDO mkdir -p "$STATE_DIR/persist"/{9router,gh}   # tool configs live in the already-persisted /persist
   $SUDO chown -R 1000:1000 "$STATE_DIR"
   fingerprint > "$WORK/last.fp"
@@ -351,6 +351,7 @@ boot() {
     -v "$STATE_DIR/opencode/share:/home/$CUSER/.local/share/opencode" \
     -v "$STATE_DIR/opencode/config:/home/$CUSER/.config/opencode" \
     -v "$STATE_DIR/opencode/state:/home/$CUSER/.local/state/opencode" \
+    -v "$STATE_DIR/opentunnel:/home/$CUSER/.local/share/opentunnel" \
     -v "$STATE_DIR/claude:/home/$CUSER/.claude" \
     -v "$STATE_DIR/codex:/home/$CUSER/.codex" \
     -v "$STATE_DIR/qoder:/home/$CUSER/.qoder" \
@@ -417,6 +418,17 @@ boot() {
   else
     log "WARNING: 9router is not answering on 20128 yet; see /tmp/9router.log inside the container"
   fi
+  # OpenCode remote access (phone app): the OpenTunnel identity is bind-mounted from the persisted
+  # ~/.local/share/opentunnel and the route/password live in ~/.config/opencode/service.json. Pin the
+  # password once, keep remote on and start the service, so the 30-day phone pairing survives every run.
+  docker exec -d -u $CUSER -e HOME="/home/$CUSER" $CNAME bash -lc '
+    command -v opencode >/dev/null || exit 0
+    opencode service get password >/dev/null 2>&1 || true
+    if [ "$(opencode service get remote 2>/dev/null)" != true ]; then
+      opencode service set remote true >/tmp/opencode-remote.log 2>&1 || true
+    fi
+    opencode service start >>/tmp/opencode-remote.log 2>&1 || true
+  '
   # Claude Code + Codex CLIs, latest by default (pin with CLAUDE_CODE_VERSION / CODEX_VERSION repo
   # variables). A failed install is logged but never blocks boot; the terminal does not depend on them.
   docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
