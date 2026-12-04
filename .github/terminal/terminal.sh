@@ -948,6 +948,29 @@ NGX
   else
     log "terminal URL: ${url:-<not ready, see cf.log>}"
   fi
+
+  # Telegram management bot (static Rust binary, long polling, admin-only). It sends the links to
+  # TG_ADMIN_ID after every successful boot and answers /links /status /save /restart /stop for
+  # this run. TG_BOT_TOKEN + TG_ADMIN_ID enable it; every other Telegram user is ignored.
+  if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_ADMIN_ID:-}" ]; then
+    local tgbin="$STATE_DIR/bin/terminal-tg-bot" tgver="v0.1.0" expected actual
+    if [ ! -x "$tgbin" ]; then
+      $SUDO mkdir -p "$STATE_DIR/bin"
+      if curl -fsSL --retry 3 -o "$WORK/terminal-tg-bot" \
+           "https://github.com/Mimoli001/terminal-tg-bot/releases/download/$tgver/terminal-tg-bot-linux-x86_64" \
+         && expected=$(curl -fsSL "https://github.com/Mimoli001/terminal-tg-bot/releases/download/$tgver/terminal-tg-bot-linux-x86_64.sha256" | awk '{print $1}') \
+         && actual=$(sha256sum "$WORK/terminal-tg-bot" | awk '{print $1}') \
+         && [ "$expected" = "$actual" ]; then
+        $SUDO install -m 0755 "$WORK/terminal-tg-bot" "$tgbin"
+      else
+        log "WARNING: could not download/verify the Telegram bot binary"
+      fi
+    fi
+    if [ -x "$tgbin" ]; then
+      STATE_DIR="$STATE_DIR" nohup "$tgbin" >"$WORK/tg-bot.log" 2>&1 &
+      log "Telegram bot started for admin $TG_ADMIN_ID (see $WORK/tg-bot.log)"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------- final / hold

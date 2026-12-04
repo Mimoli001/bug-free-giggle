@@ -5,6 +5,9 @@
 #                     If NOT set the terminal is open: anyone who knows the URL gets a shell. Keep the repo PRIVATE.
 #   TERM_SLOTS        (optional) how many terminals the UI can open, 1..12 (repo variable, default 6).
 #   TG_BOT_TOKEN, TG_CHAT_ID (optional) the terminal URL is sent to Telegram instead of being printed in the log
+#   TG_ADMIN_ID       (optional) with TG_BOT_TOKEN, starts the Rust management bot: it sends the links after
+#                     every boot and answers only this numeric Telegram user id. Commands/buttons:
+#                     /links, /status, /save, /restart (fresh run + stop this one), /stop.
 #   CF_API_TOKEN      (optional, recommended) Cloudflare API token. With CF_DOMAIN set, every run creates/reuses a
 #                     named tunnel and (re)writes the DNS record, so the terminal, /files, /browser and /desktop
 #                     are always reachable at https://<CF_SUBDOMAIN or "linux">.<CF_DOMAIN> (e.g. linux.mezd.ir).
@@ -56,6 +59,7 @@ jobs:
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
       CF_EMAIL: ${{ secrets.CF_EMAIL }}
       CF_DOMAIN: mezd.ir
