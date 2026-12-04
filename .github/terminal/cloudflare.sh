@@ -39,8 +39,16 @@ DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}";
 SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
 echo "::add-mask::$TOKEN"
 
-if [ -n "$EMAIL" ]; then AUTH=(-H "X-Auth-Email: $EMAIL" -H "X-Auth-Key: $TOKEN")
-else AUTH=(-H "Authorization: Bearer $TOKEN"); fi
+# Pick the auth scheme from the token shape, not from CF_EMAIL alone. A Global API Key is exactly
+# 37 hex chars; anything else is an API Token and MUST use "Authorization: Bearer". Otherwise
+# Cloudflare answers 6003 / 6103 "Invalid format for X-Auth-Key header" and no tunnel is created.
+if [ -n "$EMAIL" ] && printf %s "$TOKEN" | grep -Eq '^[0-9a-fA-F]{37}$'; then
+  AUTH=(-H "X-Auth-Email: $EMAIL" -H "X-Auth-Key: $TOKEN")
+  log "using Global API Key auth ($EMAIL)"
+else
+  AUTH=(-H "Authorization: Bearer $TOKEN")
+  [ -n "$EMAIL" ] && log "CF_EMAIL is set but the token is not a Global API Key; using Bearer token auth"
+fi
 
 # cf METHOD PATH [curl args...]  -> JSON body on stdout; fails (with Cloudflare's message) on success:false
 cf() {
