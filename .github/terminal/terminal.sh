@@ -31,7 +31,9 @@ LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
 # NOTE: ~/.9router (db, connect.env, runtime deps) and ~/.config/gh (hosts.yml, config.yml) are deliberately
 # NOT excluded — they are bind-mounted into the container and must survive every snapshot/restore cycle.
-STATE_EXCLUDES="${STATE_EXCLUDES-node_modules .venv __pycache__ .next .cache qoder/bin}"
+# Build outputs are the main reason checkpoints balloon: Rust target/, JS build+dist, the Dune
+# visual tool/artifact dirs and the pnpm store are all regenerable and must never be snapshotted.
+STATE_EXCLUDES="${STATE_EXCLUDES-node_modules .venv __pycache__ .next .cache qoder/bin target build dist .visual-tools visual-artifacts .pnpm-store}"
 case "$TERM_SLOTS" in ''|*[!0-9]*) TERM_SLOTS=6;; esac
 [ "$TERM_SLOTS" -ge 1 ] && [ "$TERM_SLOTS" -le 12 ] || TERM_SLOTS=6
 
@@ -166,6 +168,14 @@ _save_locked() (
   if [ "$avail" -lt 3145728 ]; then
     log "SAVE FAILED: less than 3 GiB remains on the runner; refusing to create snapshot temporaries"
     return 1
+  fi
+
+  # Make unexpected checkpoint growth visible in the log instead of silently uploading gigabytes.
+  log "state size by directory (top level):"
+  $SUDO du -h -d1 "$STATE_DIR" 2>/dev/null | sort -rh | head -8 | sed 's/^/  /' || true
+  if [ -d "$STATE_DIR/workspaces" ]; then
+    log "largest workspace entries (after excludes are applied on tar, not on this listing):"
+    $SUDO du -h -d1 "$STATE_DIR/workspaces" 2>/dev/null | sort -rh | head -8 | sed 's/^/  /' || true
   fi
 
   # SQLite files are the only staged data. They are appended as a second tar stream below, so the
