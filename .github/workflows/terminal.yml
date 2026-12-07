@@ -25,6 +25,9 @@
 #            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
 #            GitHub CLI config (~/.config/gh) are part of the state snapshot, so logins, provider
 #            keys and settings survive a reboot / a new run of this action.
+# The OpenCode phone app can also connect manually to https://linux.mezd.ir with username "dev"
+# (or "opencode") and the TTYD_PASS password. nginx routes /api and /auth to the container's
+# OpenCode service; no password is stored in this repository. This requires TTYD_PASS.
 # Terminal restore is state-based: each slot keeps its cwd; slots actually running opencode reopen
 # an idle TUI there, and other slots reopen a shell. Prompts/running requests are never replayed.
 # /desktop is a token-protected Selkies LXQt session (WebSocket transport). Its home and /workspaces
@@ -119,6 +122,7 @@ jobs:
           # (TTYD_PASS) protects the shell, because the summary of a public repository is public.
           url="$(cat "$RUNNER_TEMP/state-work/public-url" 2>/dev/null || true)"
           quick="$(cat "$RUNNER_TEMP/state-work/quick-url" 2>/dev/null || true)"
+          opencode_url="$(cat "$RUNNER_TEMP/state-work/opencode-url" 2>/dev/null || true)"
           if [ -z "$url" ]; then
             url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | head -n 1 || true)"
           fi
@@ -137,6 +141,13 @@ jobs:
               echo
               echo "Protected by HTTP basic authentication (user: ${TTYD_USER:-dev})."
               echo "Also available: $url/files/ , $url/browser/ , $url/desktop/"
+              if [ -n "$opencode_url" ]; then
+                echo
+                echo "### OpenCode phone app — manual connection"
+                echo "Server address: \`$opencode_url\`"
+                echo "Username: \`dev\` (the official app's fixed \`opencode\` username is also accepted)"
+                echo "Password: the same \`TTYD_PASS\` secret used by this page"
+              fi
               if [ -n "$quick" ] && [ "$quick" != "$url" ]; then
                 echo
                 echo "Temporary address is also connected: [Open the temporary terminal]($quick)"

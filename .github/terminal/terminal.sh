@@ -18,6 +18,7 @@ FILES_PORT=7703                                  # file explorer backend (loopba
 BROWSER_PORT=7704                                # local-address browser backend (loopback only, proxied at /browser/)
 LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside the dev container
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
+OPENCODE_PORT=49374                              # OpenCode API (container bridge only, proxied at /api/)
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
@@ -351,7 +352,7 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
-  local job="${JOB_START:-$(date +%s)}" here
+  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
@@ -428,17 +429,49 @@ boot() {
   else
     log "WARNING: 9router is not answering on 20128 yet; see /tmp/9router.log inside the container"
   fi
-  # OpenCode remote access (phone app): the OpenTunnel identity is bind-mounted from the persisted
-  # ~/.local/share/opentunnel and the route/password live in ~/.config/opencode/service.json. Pin the
-  # password once, keep remote on and start the service, so the 30-day phone pairing survives every run.
-  docker exec -d -u $CUSER -e HOME="/home/$CUSER" $CNAME bash -lc '
-    command -v opencode >/dev/null || exit 0
-    opencode service get password >/dev/null 2>&1 || true
-    if [ "$(opencode service get remote 2>/dev/null)" != true ]; then
-      opencode service set remote true >/tmp/opencode-remote.log 2>&1 || true
+  # OpenCode phone app: keep OpenTunnel as a fallback, but also expose the same API through the
+  # fixed Cloudflare hostname below. The service listens on the container bridge (never a host
+  # public interface), uses the web page password, and nginx later accepts either `dev` (manual
+  # username) or OpenCode's fixed `opencode` username before rewriting the upstream credential.
+  opencode_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
+  if [ -n "${TTYD_PASS:-}" ]; then
+    if ! docker exec -u "$CUSER" -e HOME="/home/$CUSER" -e OC_PASS="$TTYD_PASS" "$CNAME" bash -lc '
+      set -e
+      command -v opencode >/dev/null || exit 0
+      : > /tmp/opencode-remote.log
+      opencode service set hostname 0.0.0.0 >>/tmp/opencode-remote.log 2>&1
+      opencode service set port "'"$OPENCODE_PORT"'" >>/tmp/opencode-remote.log 2>&1
+      opencode service set password "$OC_PASS" >>/tmp/opencode-remote.log 2>&1
+      if [ "$(opencode service get remote 2>/dev/null)" != true ]; then
+        # OpenTunnel is only a fallback; its failure must not prevent the fixed-domain API boot.
+        opencode service set remote true >>/tmp/opencode-remote.log 2>&1 || true
+      fi
+      opencode service start >>/tmp/opencode-remote.log 2>&1
+    '; then
+      log "WARNING: OpenCode service configuration failed (see /tmp/opencode-remote.log inside the container)"
     fi
-    opencode service start >>/tmp/opencode-remote.log 2>&1 || true
-  '
+  else
+    # Without the page password, do not create the fixed-origin API route. Preserve the existing
+    # separately password-protected OpenTunnel behaviour for users who only pair with a QR code.
+    docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
+      command -v opencode >/dev/null || exit 0
+      if [ "$(opencode service get remote 2>/dev/null)" != true ]; then
+        opencode service set remote true >/tmp/opencode-remote.log 2>&1 || true
+      fi
+      opencode service start >>/tmp/opencode-remote.log 2>&1 || true
+    ' || true
+  fi
+  if [ -n "${TTYD_PASS:-}" ] && [ -n "$opencode_ip" ]; then
+    local oc_try=0 oc_code=000
+    while [ "$oc_try" -lt 30 ]; do
+      oc_code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' -u "opencode:$TTYD_PASS" \
+        "http://$opencode_ip:$OPENCODE_PORT/api/info" || true)
+      [ "$oc_code" = 200 ] && { opencode_ok=1; break; }
+      oc_try=$((oc_try + 1)); sleep 1
+    done
+  fi
+  if [ "$opencode_ok" = 1 ]; then log "OpenCode API is up for manual app connections at /api/"
+  else log "WARNING: OpenCode API is not reachable on the container bridge; manual app connections are disabled"; fi
   # Claude Code + Codex CLIs, latest by default (pin with CLAUDE_CODE_VERSION / CODEX_VERSION repo
   # variables). A failed install is logged but never blocks boot; the terminal does not depend on them.
   docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
@@ -600,7 +633,7 @@ boot() {
   # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>) are created/refreshed through the Cloudflare API on EVERY boot, so each
   # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
   local named_token="" named_url=""
-  rm -f "$WORK/public-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
+  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
   if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
     if TTYD_PORT="$TTYD_PORT" bash "$here/cloudflare.sh" provision; then
       named_token="$(cat "$WORK/cf-named.token")"; named_url="https://$(cat "$WORK/cf-named.host")"
@@ -644,6 +677,51 @@ boot() {
     local cred_b64; cred_b64=$(printf %s "$cred" | base64 -w0)
     auth_srv=$(printf '    auth_basic "terminal";\n    auth_basic_user_file %s;\n' "$WORK/htpasswd")
     ws_auth=$(printf '      proxy_set_header Authorization "Basic %s";\n' "$cred_b64")
+  fi
+
+  # Manual OpenCode app connections use the same fixed origin as the terminal. Keep /api and /auth
+  # separate from the catch-all local-browser route, preserve their prefixes, and stream SSE/WS
+  # without buffering. nginx validates dev:<TTYD_PASS> or opencode:<TTYD_PASS>, then supplies the
+  # username that the OpenCode service itself requires. The password is never embedded in the repo.
+  if [ "$opencode_ok" = 1 ]; then
+    local oc_hash oc_auth_b64
+    oc_hash=$(printf %s "$TTYD_PASS" | openssl passwd -apr1 -stdin)
+    printf 'dev:%s\nopencode:%s\n' "$oc_hash" "$oc_hash" > "$WORK/htpasswd-opencode"
+    chmod 600 "$WORK/htpasswd-opencode"
+    oc_auth_b64=$(printf %s "opencode:$TTYD_PASS" | base64 -w0)
+    cat > "$WORK/nginx-opencode-proxy.conf" <<NGX
+      proxy_pass http://$opencode_ip:$OPENCODE_PORT;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection \$connection_upgrade;
+      proxy_set_header Authorization "Basic $oc_auth_b64";
+      proxy_request_buffering off;
+      proxy_buffering off;
+      client_max_body_size 0;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+NGX
+    cat > "$WORK/nginx-opencode.conf" <<NGX
+    location /api/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+    location /auth/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+NGX
+  else
+    cat > "$WORK/nginx-opencode.conf" <<'NGX'
+    location /api/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
+    location /auth/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
+NGX
   fi
 
   # Shared by the normal /browser/ UI and the cookie-protected app paths.  The p/s locations turn
@@ -770,6 +848,7 @@ $auth_srv
       proxy_send_timeout 300s;
     }
     include $WORK/nginx-slots.conf;
+    include $WORK/nginx-opencode.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     # Absolute URLs inside a proxied app land here.  browser-server.js only accepts them when the
@@ -818,6 +897,7 @@ $auth_srv
       proxy_read_timeout 300s;
       proxy_send_timeout 300s;
     }
+    include $WORK/nginx-opencode.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     location = /ws {
@@ -871,6 +951,16 @@ NGX
     cat "$WORK"/ttyd-*.log "$WORK/nginx-error.log" 2>/dev/null || true
     $SUDO ss -ltnp | grep -E ":$TTYD_PORT|:$TTYD_SLOT_BASE" || true
     exit 1
+  fi
+  if [ "$opencode_ok" = 1 ]; then
+    local oc_proxy_code
+    oc_proxy_code=$(curl -s -o /dev/null -w '%{http_code}' -u "dev:$TTYD_PASS" \
+      "http://127.0.0.1:$TTYD_PORT/api/info" || true)
+    if [ "$oc_proxy_code" = 200 ]; then
+      log "OpenCode manual app endpoint is healthy at /api/info (users: dev, opencode)"
+    else
+      log "WARNING: OpenCode endpoint returned HTTP $oc_proxy_code through nginx"
+    fi
   fi
   # tunnel
   if ! command -v cloudflared >/dev/null; then
@@ -957,6 +1047,10 @@ NGX
     log "terminal URL: $url (fixed address)"
   else
     log "terminal URL: ${url:-<not ready, see cf.log>}"
+  fi
+  if [ "$opencode_ok" = 1 ] && [ -n "$url" ]; then
+    printf %s "$url" > "$WORK/opencode-url"
+    log "OpenCode app manual server: $url (username: dev; password: TTYD_PASS)"
   fi
 
   # Telegram management bot (static Rust binary, long polling, admin-only). It sends the links to
