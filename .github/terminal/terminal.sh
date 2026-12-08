@@ -19,6 +19,7 @@ BROWSER_PORT=7704                                # local-address browser backend
 LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside the dev container
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
 OPENCODE_PORT=49374                              # OpenCode API (container bridge only, proxied at /api/)
+ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
@@ -352,7 +353,7 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
-  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0
+  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0 router_gateway_ip="" router_gateway_ok=0
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
@@ -429,6 +430,30 @@ boot() {
   else
     log "WARNING: 9router is not answering on 20128 yet; see /tmp/9router.log inside the container"
   fi
+
+  # Public OpenAI-compatible 9router endpoint. This is a separate sidecar, not a 9router patch:
+  # 9router remains loopback-only, while the gateway enforces Bearer TTYD_PASS, keeps upstream
+  # requests alive after client disconnects, coalesces duplicates and replays successes for 10 min.
+  if [ "$router_up" = 1 ] && [ -n "${TTYD_PASS:-}" ]; then
+    router_gateway_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
+    docker cp "$here/router-gateway.js" "$CNAME:/tmp/router-gateway.js" >/dev/null
+    docker exec -u root "$CNAME" chmod 644 /tmp/router-gateway.js
+    docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN="$TTYD_PASS" \
+      -e ROUTER_GATEWAY_PORT="$ROUTER_GATEWAY_PORT" -e ROUTER_UPSTREAM_PORT=20128 \
+      "$CNAME" bash -lc 'exec node /tmp/router-gateway.js >>/tmp/router-gateway.log 2>&1'
+    if [ -n "$router_gateway_ip" ]; then
+      local router_try=0
+      while [ "$router_try" -lt 15 ]; do
+        if [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://$router_gateway_ip:$ROUTER_GATEWAY_PORT/healthz" || true)" = 200 ]; then
+          router_gateway_ok=1; break
+        fi
+        router_try=$((router_try + 1)); sleep 1
+      done
+    fi
+  fi
+  if [ "$router_gateway_ok" = 1 ]; then log "9router public gateway is up at /v1/ (Bearer auth, 10-minute replay cache)"
+  else log "9router public gateway is disabled (it requires 9router and TTYD_PASS)"; fi
+
   # OpenCode phone app: keep OpenTunnel as a fallback, but also expose the same API through the
   # fixed Cloudflare hostname below. The service listens on the container bridge (never a host
   # public interface), uses the web page password, and nginx later accepts either `dev` (manual
@@ -633,7 +658,7 @@ boot() {
   # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>) are created/refreshed through the Cloudflare API on EVERY boot, so each
   # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
   local named_token="" named_url=""
-  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
+  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/router-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
   if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
     if TTYD_PORT="$TTYD_PORT" bash "$here/cloudflare.sh" provision; then
       named_token="$(cat "$WORK/cf-named.token")"; named_url="https://$(cat "$WORK/cf-named.host")"
@@ -721,6 +746,36 @@ NGX
     cat > "$WORK/nginx-opencode.conf" <<'NGX'
     location /api/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
     location /auth/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
+NGX
+  fi
+
+  # 9router's public /v1 endpoint uses Bearer auth at the sidecar, not the terminal's Basic auth.
+  # Request buffering lets nginx finish receiving an upload before a dropped client can affect it;
+  # proxy_ignore_client_abort keeps the gateway (and therefore 9router) running for the replay cache.
+  if [ "$router_gateway_ok" = 1 ]; then
+    cat > "$WORK/nginx-router.conf" <<NGX
+    location = /v1 { auth_basic off; return 308 /v1/; }
+    location /v1/ {
+      auth_basic off;
+      proxy_pass http://$router_gateway_ip:$ROUTER_GATEWAY_PORT;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Connection "";
+      proxy_ignore_client_abort on;
+      proxy_request_buffering on;
+      proxy_buffering off;
+      client_max_body_size 32m;
+      proxy_read_timeout 900s;
+      proxy_send_timeout 900s;
+    }
+NGX
+  else
+    cat > "$WORK/nginx-router.conf" <<'NGX'
+    location = /v1 { auth_basic off; default_type text/plain; return 503 "9router gateway is unavailable\n"; }
+    location /v1/ { auth_basic off; default_type text/plain; return 503 "9router gateway is unavailable\n"; }
 NGX
   fi
 
@@ -849,6 +904,7 @@ $auth_srv
     }
     include $WORK/nginx-slots.conf;
     include $WORK/nginx-opencode.conf;
+    include $WORK/nginx-router.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     # Absolute URLs inside a proxied app land here.  browser-server.js only accepts them when the
@@ -898,6 +954,7 @@ $auth_srv
       proxy_send_timeout 300s;
     }
     include $WORK/nginx-opencode.conf;
+    include $WORK/nginx-router.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     location = /ws {
@@ -961,6 +1018,13 @@ NGX
     else
       log "WARNING: OpenCode endpoint returned HTTP $oc_proxy_code through nginx"
     fi
+  fi
+  if [ "$router_gateway_ok" = 1 ]; then
+    local router_proxy_code
+    router_proxy_code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Authorization: Bearer $TTYD_PASS" \
+      "http://127.0.0.1:$TTYD_PORT/v1/models" || true)
+    if [ "$router_proxy_code" = 200 ]; then log "9router endpoint is healthy at /v1/models"
+    else log "WARNING: 9router endpoint returned HTTP $router_proxy_code through nginx"; fi
   fi
   # tunnel
   if ! command -v cloudflared >/dev/null; then
@@ -1051,6 +1115,10 @@ NGX
   if [ "$opencode_ok" = 1 ] && [ -n "$url" ]; then
     printf %s "$url" > "$WORK/opencode-url"
     log "OpenCode app manual server: $url (username: dev; password: TTYD_PASS)"
+  fi
+  if [ "$router_gateway_ok" = 1 ] && [ -n "$url" ]; then
+    printf '%s/v1' "$url" > "$WORK/router-url"
+    log "9router OpenAI-compatible endpoint: $url/v1 (Bearer TTYD_PASS)"
   fi
 
   # Telegram management bot (static Rust binary, long polling, admin-only). It sends the links to
