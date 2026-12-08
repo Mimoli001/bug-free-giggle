@@ -714,21 +714,37 @@ boot() {
     printf 'dev:%s\nopencode:%s\n' "$oc_hash" "$oc_hash" > "$WORK/htpasswd-opencode"
     chmod 600 "$WORK/htpasswd-opencode"
     oc_auth_b64=$(printf %s "opencode:$TTYD_PASS" | base64 -w0)
+    cat > "$WORK/nginx-opencode-upstream.conf" <<NGX
+  upstream opencode_api {
+    server $opencode_ip:$OPENCODE_PORT;
+    keepalive 32;
+    keepalive_timeout 60s;
+    keepalive_requests 1000;
+  }
+  # Ordinary API calls reuse upstream connections; WebSocket routes still get a real upgrade.
+  map \$http_upgrade \$opencode_connection { default upgrade; '' ''; }
+NGX
     cat > "$WORK/nginx-opencode-proxy.conf" <<NGX
-      proxy_pass http://$opencode_ip:$OPENCODE_PORT;
+      proxy_pass http://opencode_api;
       proxy_http_version 1.1;
       proxy_set_header Host \$host;
       proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
       proxy_set_header X-Forwarded-Host \$host;
       proxy_set_header X-Forwarded-Proto \$forwarded_proto;
       proxy_set_header Upgrade \$http_upgrade;
-      proxy_set_header Connection \$connection_upgrade;
+      proxy_set_header Connection \$opencode_connection;
       proxy_set_header Authorization "Basic $oc_auth_b64";
+      proxy_set_header Accept-Encoding "";
       proxy_request_buffering off;
       proxy_buffering off;
+      proxy_cache off;
+      proxy_socket_keepalive on;
+      gzip off;
       client_max_body_size 0;
+      proxy_connect_timeout 5s;
       proxy_read_timeout 86400s;
       proxy_send_timeout 86400s;
+      send_timeout 86400s;
 NGX
     cat > "$WORK/nginx-opencode.conf" <<NGX
     location /api/ {
@@ -743,6 +759,7 @@ NGX
     }
 NGX
   else
+    : > "$WORK/nginx-opencode-upstream.conf"
     cat > "$WORK/nginx-opencode.conf" <<'NGX'
     location /api/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
     location /auth/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
@@ -864,6 +881,7 @@ http {
   scgi_temp_path $WORK/nginx-tmp/scgi;
   map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
   map \$http_x_forwarded_proto \$forwarded_proto { default \$http_x_forwarded_proto; '' \$scheme; }
+  include $WORK/nginx-opencode-upstream.conf;
   server {
     listen 127.0.0.1:$TTYD_PORT;
     absolute_redirect off;
@@ -931,6 +949,7 @@ http {
   scgi_temp_path $WORK/nginx-tmp/scgi;
   map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
   map \$http_x_forwarded_proto \$forwarded_proto { default \$http_x_forwarded_proto; '' \$scheme; }
+  include $WORK/nginx-opencode-upstream.conf;
   server {
     listen 127.0.0.1:$TTYD_PORT;
     absolute_redirect off;
@@ -1037,7 +1056,8 @@ NGX
     # named tunnel: fixed hostname. TUNNEL_TOKEN via env keeps the token out of the process list.
     for attempt in 1 2 3; do
       : > "$WORK/cf.log"
-      TUNNEL_TOKEN="$named_token" nohup cloudflared tunnel --no-autoupdate --protocol http2 run >"$WORK/cf.log" 2>&1 &
+      TUNNEL_TOKEN="$named_token" nohup setsid bash "$here/tunnel.sh" "$WORK/cf.log" \
+        cloudflared tunnel --no-autoupdate --protocol http2 run >/dev/null 2>&1 &
       CF_PID=$!
       for _ in $(seq 30); do
         grep -q 'Registered tunnel connection' "$WORK/cf.log" 2>/dev/null && { up=1; break; }
@@ -1046,7 +1066,7 @@ NGX
       done
       [ "$up" = 1 ] && break
       log "named tunnel did not register (attempt $attempt/3):"; tail -n 8 "$WORK/cf.log" | sed 's/^/  /' || true
-      kill "$CF_PID" 2>/dev/null || true; sleep 2
+      terminate_group "$CF_PID"; sleep 2
     done
     if [ "$up" = 1 ]; then
       url="$named_url"
@@ -1072,6 +1092,8 @@ NGX
     if [ "$up" = 1 ]; then quick_log="$WORK/cf-quick.log"; quick_tries=1; fi
     for attempt in $(seq 1 "$quick_tries"); do
       : > "$quick_log"
+      # Keep quick tunnels one-shot: a restart would create a new random hostname and leave the
+      # already published quick-url/live pointer stale. Only the fixed named tunnel is supervised.
       nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$TTYD_PORT" >"$quick_log" 2>&1 &
       CF_PID=$!
       qurl=""
