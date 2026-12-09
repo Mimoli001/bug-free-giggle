@@ -136,19 +136,30 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
 }
 
 /* ---------------------------------------------------------------- settings */
-#settings{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:16px;
+#settings{position:fixed;inset:0;z-index:90;display:grid;place-items:center;
+  padding-top:max(10px,env(safe-area-inset-top));padding-bottom:max(10px,env(safe-area-inset-bottom));
+  padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right));
   background:rgba(0,0,0,.65);backdrop-filter:blur(3px)}
 #settings[hidden]{display:none}
-.modal-card{width:min(380px,100%);overflow:hidden;border:1px solid var(--line2);
-  border-radius:2px;background:#000;box-shadow:0 24px 60px #000c}
-.modal-head{display:flex;align-items:center;gap:10px;height:44px;padding:0 6px 0 14px;
-  border-bottom:1px solid var(--line);font-size:12.5px}
-.modal-head b{font-weight:600}
+.modal-card{width:min(560px,100%);max-height:min(88dvh,760px);display:flex;flex-direction:column;
+  overflow:hidden;border:1px solid var(--line2);border-radius:10px;background:#000;
+  box-shadow:0 24px 60px #000c,0 4px 16px #0009}
+.modal-head{flex:0 0 auto;display:flex;align-items:center;gap:10px;min-height:56px;
+  padding:8px 8px 8px 18px;border-bottom:1px solid var(--line)}
+.modal-titlewrap{display:flex;flex-direction:column;gap:1px;min-width:0}
+.modal-head b{font-size:14px;font-weight:600;letter-spacing:.1px}
+.modal-sub{font-size:11px;color:var(--dim)}
 .modal-head .ib{margin-left:auto}
-.setrow{display:flex;align-items:center;justify-content:space-between;gap:14px;height:46px;
-  padding:0 14px;font-size:12.5px;color:var(--muted);cursor:pointer}
+.modal-body{overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 0 6px}
+.set-section{padding:14px 18px 14px}
+.set-section+.set-section{border-top:1px solid rgba(255,255,255,.07)}
+.set-section h3{margin:0 0 8px;font-size:10.5px;font-weight:600;letter-spacing:1.4px;
+  text-transform:uppercase;color:var(--dim)}
+.setdesc{margin:0 0 4px;font-size:12px;line-height:1.65;color:var(--muted)}
+.setrow{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:48px;
+  padding:4px 2px;font-size:12.5px;color:var(--muted);cursor:pointer;border-radius:6px}
 .setrow:hover{background:#ffffff06}
-.setrow+.setrow{border-top:1px solid rgba(255,255,255,.07)}
+.setrow+.setrow{margin-top:2px}
 .sw{position:relative;flex:0 0 auto;width:38px;height:21px}
 .sw input{position:absolute;inset:0;z-index:2;margin:0;opacity:0;cursor:pointer}
 .sw i{position:absolute;inset:0;border-radius:11px;border:1px solid var(--line2);
@@ -159,7 +170,38 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
 .sw input:checked+i{background:#fff;border-color:#fff}
 .sw input:checked+i::after{transform:translateX(17px);background:#000}
 .sw input:focus-visible+i{outline:2px solid #fff;outline-offset:2px}
-.sethint{margin:0;padding:10px 14px 14px;font-size:11px;line-height:1.6;color:var(--dim)}
+.sethint{margin:0;padding:10px 18px 14px;font-size:11px;line-height:1.65;color:var(--dim)}
+/* checkpoint */
+.ckpt-statusrow{display:flex;align-items:center;gap:8px;min-height:26px;margin-top:8px}
+.ckpt-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.ckpt-dot.queued{background:var(--warn);animation:pulse 1.15s infinite}
+.ckpt-dot.running{background:var(--warn);animation:pulse 1.15s infinite}
+.ckpt-dot.success{background:var(--ok);box-shadow:0 0 7px rgba(47,210,127,.55)}
+.ckpt-dot.failed{background:var(--bad)}
+.ckpt-state{font-size:12.5px;font-weight:600;color:var(--txt)}
+.ckpt-msg{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ckpt-time{margin-left:auto;flex:0 0 auto;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.ckpt-btn{width:100%;height:40px;margin-top:10px;border:1px solid #fff;border-radius:6px;
+  background:#fff;color:#000;font-size:12.5px;font-weight:700;cursor:pointer;
+  transition:background .13s,color .13s,opacity .13s}
+.ckpt-btn:hover:not(:disabled){background:#e4e4e4}
+.ckpt-btn:active:not(:disabled){background:#cfcfcf}
+.ckpt-btn:disabled{opacity:.45;cursor:default}
+.ckpt-btn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.ckpt-log{height:clamp(120px,26dvh,220px);overflow:auto;margin:10px 0 0;padding:10px 12px;
+  border:1px solid var(--line);border-radius:6px;background:#050505;
+  font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:rgba(255,255,255,.62);
+  white-space:pre-wrap;word-break:break-word;-webkit-overflow-scrolling:touch}
+.ckpt-log::-webkit-scrollbar{width:8px;height:8px}
+.ckpt-log::-webkit-scrollbar-thumb{background:rgba(255,255,255,.22);border-radius:4px}
+.ckpt-log::-webkit-scrollbar-track{background:transparent}
+@media (max-width:560px){
+  .modal-card{width:100%;max-height:calc(100dvh - 20px);border-radius:8px}
+  .modal-head{min-height:52px;padding-left:14px}
+  .set-section{padding:12px 14px}
+  .ckpt-log{height:clamp(110px,24dvh,190px)}
+  .sethint{padding-left:14px;padding-right:14px}
+}
 
 /* ---------------------------------------------------------------- frozen */
 /* A non-blocking banner: the frozen buffer stays visible and scrollable while the next run boots. */
@@ -370,18 +412,40 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
 <div id="settings" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
   <div class="modal-card">
     <div class="modal-head">
-      <b id="settingsTitle">Settings</b>
+      <div class="modal-titlewrap">
+        <b id="settingsTitle">Settings</b>
+        <span class="modal-sub">Terminal &amp; session</span>
+      </div>
       <button class="ib" id="setClose" title="Close" aria-label="Close settings">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"
              stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg></button>
     </div>
-    <label class="setrow"><span>Session timer</span>
-      <span class="sw"><input type="checkbox" id="setTime"><i></i></span></label>
-    <label class="setrow"><span>System stats</span>
-      <span class="sw"><input type="checkbox" id="setStats"><i></i></span></label>
-    <p class="sethint">The timer counts down to the session safety margin. System stats
-      come from the runner host and are only queried while enabled. Drag tabs to reorder
-      them (on touch use the grip; Alt+←/→ moves the focused tab).</p>
+    <div class="modal-body">
+      <section class="set-section" aria-labelledby="setSecSession">
+        <h3 id="setSecSession">Session</h3>
+        <label class="setrow"><span>Session timer</span>
+          <span class="sw"><input type="checkbox" id="setTime"><i></i></span></label>
+        <label class="setrow"><span>System stats</span>
+          <span class="sw"><input type="checkbox" id="setStats"><i></i></span></label>
+      </section>
+      <section class="set-section" aria-labelledby="setSecCheckpoint">
+        <h3 id="setSecCheckpoint">Checkpoint</h3>
+        <p class="setdesc">Save a snapshot of this session right now — workspaces, terminal
+          sessions (including which OpenCode session each pane had and whether it was busy) and
+          tool state. The next session restores from it. Stages are logged live below.</p>
+        <div class="ckpt-statusrow" aria-live="polite">
+          <span id="ckptDot" class="ckpt-dot idle"></span>
+          <span id="ckptState" class="ckpt-state">Idle</span>
+          <span id="ckptMsg" class="ckpt-msg"></span>
+          <span id="ckptTime" class="ckpt-time"></span>
+        </div>
+        <button class="ckpt-btn" id="ckptBtn">Request checkpoint</button>
+        <pre class="ckpt-log" id="ckptLog" role="log" aria-label="Checkpoint live log" tabindex="0">No checkpoint activity yet.</pre>
+      </section>
+      <p class="sethint">The timer counts down to the session safety margin. System stats
+        come from the runner host and are only queried while enabled. Drag tabs to reorder
+        them (on touch use the grip; Alt+←/→ moves the focused tab).</p>
+    </div>
   </div>
 </div>
 <div id="frozen" hidden role="status" aria-live="polite">
@@ -1365,13 +1429,80 @@ function applyHud() {
   hudTimeTick();
 }
 
+/* ---------------------------------------------------------- checkpoint ui */
+let ckptTimer = 0, ckptBusy = false;
+const CKPT_LABEL = { idle: "Idle", queued: "Queued", running: "Running", success: "Saved", failed: "Failed" };
+
+function renderCheckpoint(d, keepLog) {
+  const logEl = $("#ckptLog"), btn = $("#ckptBtn");
+  if (!logEl || !btn) return;
+  const state = (d && d.state) || "idle";
+  $("#ckptDot").className = "ckpt-dot " + state;
+  $("#ckptState").textContent = CKPT_LABEL[state] || state;
+  $("#ckptMsg").textContent = (d && d.msg) || "";
+  $("#ckptTime").textContent = d && d.ts ? new Date(d.ts * 1000).toLocaleTimeString() : "";
+  if (!keepLog) {
+    const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
+    const lines = (d && d.log) || [];
+    logEl.textContent = lines.length ? lines.join("\n") : "No checkpoint activity yet.";
+    if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+  }
+  const busy = state === "queued" || state === "running";
+  btn.disabled = frozen || busy;
+  btn.textContent = frozen ? "Checkpoint unavailable while frozen"
+    : state === "running" ? "Checkpoint running…"
+    : state === "queued" ? "Checkpoint queued…"
+    : "Request checkpoint";
+}
+
+async function pollCheckpoint() {
+  if (frozen) {
+    renderCheckpoint({ state: "idle", msg: "Session frozen — available in the next session" }, true);
+    return;
+  }
+  if (ckptBusy) return;
+  ckptBusy = true;
+  try {
+    const r = await tf("/files/api/checkpoint");
+    if (!r.ok) throw new Error("checkpoint status unavailable");
+    renderCheckpoint(await r.json());
+  } catch (e) {
+    renderCheckpoint({ state: "failed", msg: "Checkpoint service unavailable" }, true);
+  } finally { ckptBusy = false; }
+}
+
+async function requestCheckpoint() {
+  const btn = $("#ckptBtn");
+  if (frozen || !btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Requesting…";
+  try {
+    const r = await fetch("/files/api/checkpoint", { method: "POST", headers: { "X-Files": "1" } });
+    if (!r.ok) throw new Error("request failed");
+    toast("Checkpoint requested");
+  } catch (e) {
+    toast("Could not request checkpoint");
+  }
+  pollCheckpoint();
+}
+
+function startCkptPolling() {
+  pollCheckpoint();
+  if (!ckptTimer) ckptTimer = setInterval(pollCheckpoint, 1500);
+}
+function stopCkptPolling() {
+  if (ckptTimer) { clearInterval(ckptTimer); ckptTimer = 0; }
+}
+
 function openSettings() {
   $("#setTime").checked = hud.time;
   $("#setStats").checked = hud.stats;
   $("#settings").hidden = false;
+  startCkptPolling();
   try { $("#setClose").focus(); } catch (e) {}
 }
 function closeSettings() {
+  stopCkptPolling();
   $("#settings").hidden = true;
   try { $("#bMore").focus(); } catch (e) {}
 }
@@ -1427,6 +1558,7 @@ $("#setTime").addEventListener("change", ev => {
 $("#setStats").addEventListener("change", ev => {
   hud.stats = ev.target.checked; saveHud(); applyHud();
 });
+$("#ckptBtn").addEventListener("click", requestCheckpoint);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   if (frozen) { probeNext(true); return; }

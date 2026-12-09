@@ -81,7 +81,26 @@ sort_stamps() {
   # fixed-width (19 chars); rank by it first, then by the full stamp. New stamps are fixed-width.
   awk '{print substr($0,1,19), $0}' | sort -r | awk '{print $2}'
 }
-fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+fingerprint() { $SUDO find "$STATE_DIR" -type f ! -name '.checkpoint.log' ! -name '.checkpoint-status.json' ! -name '.checkpoint-status.json.tmp' -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+
+# Manual-checkpoint reporting for the web UI (Settings -> Request checkpoint). Only active when
+# CHECKPOINT_LOG is set (hold loop sets it for .save-now requests, never for autosave/final), so
+# routine saves never touch these files. They live in the workspace root so files-server can serve
+# them at /files/api/checkpoint; fingerprint() and the tar excludes above keep them out of snapshots.
+ckpt_log() {
+  [ -n "${CHECKPOINT_LOG:-}" ] || return 0
+  [ -d "$STATE_DIR/workspaces" ] || return 0
+  printf '[%s] %s\n' "$(date +%H:%M:%S)" "$1" | $SUDO tee -a "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
+  $SUDO chown 1000:1000 "$STATE_DIR/workspaces/.checkpoint.log" 2>/dev/null || true
+}
+ckpt_status() {
+  [ -n "${CHECKPOINT_LOG:-}" ] || return 0
+  [ -d "$STATE_DIR/workspaces" ] || return 0
+  local msg=${2//\"/}
+  printf '{"state":"%s","msg":"%s","ts":%s}\n' "$1" "$msg" "$(date +%s)" | $SUDO tee "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" >/dev/null 2>&1 || return 0
+  $SUDO mv -f "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
+  $SUDO chown 1000:1000 "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
+}
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
 # The branch holds one parentless commit with the currently reachable URL; a frozen page polls
@@ -180,7 +199,10 @@ _save_locked() (
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
   fp=$(fingerprint)
   if [ -z "${FORCE_SAVE:-}" ] && [ -f "$WORK/last.fp" ] && [ "$fp" = "$(cat "$WORK/last.fp")" ]; then
-    log "save check: no changes since the last snapshot — nothing to upload (OK)"; return 0
+    log "save check: no changes since the last snapshot — nothing to upload (OK)"
+    ckpt_status success "No changes since last snapshot"
+    ckpt_log "No changes since last snapshot; already checkpointed"
+    return 0
   fi
   rm -rf "$snap" "$out"; mkdir -p "$out" "$snap"
   cleanup_save() {
@@ -226,7 +248,9 @@ _save_locked() (
 
   # SQLite files are the only staged data. They are appended as a second tar stream below, so the
   # main tree excludes live databases without renaming backups or changing directory metadata.
-  local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='.save-now')
+  ckpt_status running "Staging databases"
+  ckpt_log "Staging sqlite backups"
+  local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='.save-now' --exclude='.checkpoint.log' --exclude='.checkpoint-status.json' --exclude='.checkpoint-status.json.tmp')
   for x in $STATE_EXCLUDES; do ex+=(--exclude="$x"); done
   while IFS= read -r -d '' db; do
     local rel="${db#"$STATE_DIR"/}"; mkdir -p "$snap/$(dirname "$rel")"
@@ -241,6 +265,8 @@ _save_locked() (
   split_filter="bash $(printf '%q' "$here/state-upload-chunk.sh")"
   export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT MAX_UPLOADS
 
+  ckpt_status running "Compressing, encrypting and uploading snapshot"
+  ckpt_log "Uploading snapshot chunks"
   # Stream the original tree directly: no second full-state copy and no complete compressed output.
   # At most four 200 MiB chunks upload in parallel and are deleted as each finishes. Compression
   # level 1 keeps final saves within the cancellation window; zstd still handles the long zero runs.
@@ -271,7 +297,9 @@ _save_locked() (
     log "save upload: the stream or at least one chunk failed; the new snapshot will not be marked complete"
     return 1
   fi
+  ckpt_log "All chunks uploaded; publishing manifest"
   timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
+  ckpt_log "Manifest published; verifying release assets"
 
   # Verify every streamed chunk and the manifest, not only the files that remain locally.
   have=$(assets)
@@ -279,8 +307,10 @@ _save_locked() (
     echo "$have" | grep -qx "$want" || { log "save verify: asset $want is missing after upload"; missing=1; }
   done
   [ "${missing:-0}" = 0 ] || return 1
+  ckpt_log "Verified against release asset list"
   echo "$fp" > "$WORK/last.fp"     # only after a verified upload, so a failure is retried on the next autosave
 
+  ckpt_log "Pruning older snapshots"
   # Retention: keep the newest $KEEP complete snapshots. The snapshot just published is ALWAYS
   # kept (explicit guard, independent of sort/pagination quirks above), and only assets that parse
   # as state-* of an older, non-kept snapshot are deleted -- never unrelated release assets.
@@ -297,6 +327,8 @@ $keep_ts";; esac
   size=$(awk '{s += $1} END {printf "%.0f", s}' "$out/state-$ts.sizes")
   size=$(numfmt --to=iec-i --suffix=B "$size")
   log "SAVE SUCCESS: snapshot $ts streamed and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
+  ckpt_status success "Checkpoint saved successfully"
+  ckpt_log "Checkpoint saved successfully ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
 )
 
 # Kill a complete save process group and wait until it is gone. Background uploaders inherit the
@@ -348,11 +380,15 @@ save() {
   if [ ! -f "$STATE_DIR.restored" ]; then
     log "SAVE FAILED: refusing to save because the state was never restored"
     echo "::error title=Save refused::state was never restored (the restore step must run first)"
+    ckpt_status failed "State was never restored in this run"
     return 1
   fi
+  ckpt_status running "Capturing terminal sessions"
+  ckpt_log "Checkpoint started"
   # Capture cwd and the live foreground app before every disk snapshot, not only during final.
   # This keeps the next boot faithful even when the latest usable snapshot is an autosave.
   snapshot_sessions
+  ckpt_log "Terminal sessions captured"
   local rc=0
   set +e
   (
@@ -367,6 +403,8 @@ save() {
   if [ "$rc" -ne 0 ]; then
     log "SAVE FAILED (rc=$rc): this snapshot was not stored; the previous complete snapshot is still intact and the next autosave will retry"
     echo "::error title=State save failed::upload did not complete (rc=$rc); the previous snapshot is intact, next autosave will retry"
+    ckpt_status failed "Checkpoint failed; previous snapshot intact"
+    ckpt_log "Checkpoint FAILED (rc=$rc); previous snapshot intact"
   fi
   return "$rc"
 }
@@ -1317,11 +1355,17 @@ hold() {
   while [ "$stop" = 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
     sleep 5 & wait $! || true
     [ "$stop" = 0 ] || break
-    local want=0
-    if [ -e "$STATE_DIR/workspaces/.save-now" ]; then $SUDO rm -f "$STATE_DIR/workspaces/.save-now"; want=1   # in the terminal: touch /workspaces/.save-now
+    local want=0 manual=0
+    if [ -e "$STATE_DIR/workspaces/.save-now" ]; then
+      $SUDO rm -f "$STATE_DIR/workspaces/.save-now"; want=1; manual=1   # touch /workspaces/.save-now, or Settings -> Request checkpoint
+      printf '' | $SUDO tee "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
+      ( CHECKPOINT_LOG=1; ckpt_status queued "Checkpoint queued"; ckpt_log "Checkpoint queued" )
     elif [ $(( $(date +%s) - last )) -ge "$SAVE_EVERY" ]; then want=1; fi
     if [ "$want" = 1 ]; then
-      setsid bash "$0" save & spid=$!        # own process group, so Cancel can kill the whole save pipeline
+      # Manual requests always force a fresh snapshot and stream stage logs to the UI; routine
+      # autosaves keep the fingerprint-skip behaviour and stay silent in the UI.
+      if [ "$manual" = 1 ]; then CHECKPOINT_LOG=1 FORCE_SAVE=1 setsid bash "$0" save & else setsid bash "$0" save & fi
+      spid=$!        # own process group, so Cancel can kill the whole save pipeline
       # Poll instead of one unbounded wait: a wedged autosave must never carry the session past its
       # deadline (or the job's 6h cap), because the final save and the chained next run depend on
       # this loop reaching the deadline. The last verified snapshot stays intact either way.

@@ -112,6 +112,35 @@ async function systemStats() {
   };
 }
 
+/* ------------------------------------------------------------- checkpoint */
+/* Manual checkpoint requests from the terminal Settings modal. POST creates the .save-now
+ * trigger that the hold loop in terminal.sh consumes (within ~5s, forced save with live stage
+ * logging); GET reports the status JSON + log tail that terminal.sh writes during that save.
+ * Both files live in the workspace root and are excluded from snapshots/fingerprints there. */
+
+const CKPT_TRIGGER = path.join(ROOT, '.save-now');
+const CKPT_STATUS = path.join(ROOT, '.checkpoint-status.json');
+const CKPT_LOG = path.join(ROOT, '.checkpoint.log');
+
+async function checkpointStatus() {
+  const status = { state: 'idle', msg: 'No checkpoint requested yet', ts: 0 };
+  try {
+    const parsed = JSON.parse(await fsp.readFile(CKPT_STATUS, 'utf8'));
+    if (parsed && typeof parsed === 'object') Object.assign(status, parsed);
+  } catch {}
+  let log = [];
+  try {
+    const text = await fsp.readFile(CKPT_LOG, 'utf8');
+    log = text.split('\n').filter(Boolean).slice(-120);
+  } catch {}
+  return { ...status, log };
+}
+
+async function requestCheckpoint() {
+  await fsp.writeFile(CKPT_TRIGGER, '', 'utf8');
+  return checkpointStatus();
+}
+
 /* ------------------------------------------------------------------ paths */
 
 const isInside = p => p === ROOT || p.startsWith(ROOT + path.sep);
@@ -440,6 +469,8 @@ async function handle(req, res) {
 
   if (p === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, root: routeLabel() });
   if (p === '/api/stats' && req.method === 'GET') return json(res, 200, await systemStats());
+  if (p === '/api/checkpoint' && req.method === 'GET') return json(res, 200, await checkpointStatus());
+  if (p === '/api/checkpoint' && req.method === 'POST') return json(res, 200, { ok: true, ...(await requestCheckpoint()) });
   if (p === '/api/list' && req.method === 'GET') return json(res, 200, await listDir(q.get('path') || ''));
   if (p === '/api/read' && req.method === 'GET') return json(res, 200, await readFile(q.get('path') || ''));
 
