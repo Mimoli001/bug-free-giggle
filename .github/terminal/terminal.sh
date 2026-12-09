@@ -20,6 +20,11 @@ LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside 
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
 OPENCODE_PORT=49374                              # OpenCode API (container bridge only, proxied at /api/)
 ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
+# 9router is PINNED: the gateway, upstream-key provisioning and DB assumptions in this repo are
+# built and tested against 0.5.128, and a silent npm upgrade once changed its remote-API auth
+# behaviour under us. Override only deliberately, via the NINEROUTER_VERSION repo variable.
+NINEROUTER_VERSION="${NINEROUTER_VERSION:-0.5.128}"
+case "$NINEROUTER_VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) NINEROUTER_VERSION=0.5.128;; esac
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
@@ -56,7 +61,7 @@ notify() {  # optional Telegram message (keeps the URL out of public logs)
   curl -fsS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=$TG_CHAT_ID" --data-urlencode "text=$1" >/dev/null || true
 }
-assets() { gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true; }
+assets() { timeout 30 gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true; }
 fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
@@ -189,8 +194,8 @@ _save_locked() (
     sqlite_backup "$db" "$snap/$rel"
   done < <($SUDO find "$STATE_DIR" -type f -name '*.db' -print0)
 
-  gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
-    gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
+  timeout 60 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
+    timeout 60 gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
       --notes "Auto-managed encrypted snapshots. Do not edit." --latest=false >/dev/null
   : > "$out/state-$ts.done"; : > "$out/state-$ts.sizes"
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -383,18 +388,24 @@ boot() {
   '
   # opencode v2 ships on npm as `@opencode/cli`; the old `opencode-ai` package is the v1 line and
   # self-migrates to v2 on first run — installing the v2 package directly avoids that surprise.
-  # 9router keeps its DB, dashboard password, connect.env and API keys in ~/.9router.  BOTH tools
-  # are version-checked against npm on every boot: a missing or stale install is upgraded.  Their
+  # 9router keeps its DB, dashboard password, connect.env and API keys in ~/.9router.
+  # opencode tracks npm latest, but 9router is pinned to NINEROUTER_VERSION (default 0.5.128):
+  # every boot reinstalls exactly that version when the image has another one, so a new upstream
+  # release can never change auth behaviour or DB schema under the gateway unnoticed. Their
   # config/data dirs are bind-mounted from the state snapshot (see docker run above), so settings
   # and sign-ins survive a reboot and a fresh run of this action.
-  docker exec -u $CUSER $CNAME $sh '
+  docker exec -u $CUSER -e NINEROUTER_VERSION="$NINEROUTER_VERSION" $CNAME $sh '
     ensure_latest() {
-      bin=$1; pkg=$2; allow=$3
+      bin=$1; pkg=$2; allow=$3; pinned=${4:-}
       have=$("$bin" --version 2>/dev/null | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)
-      want=$(npm view "$pkg" version 2>/dev/null | tail -1 || true)
-      [ -n "$want" ] || want=latest   # registry unreachable: still try a normal upgrade
+      if [ -n "$pinned" ]; then
+        want="$pinned"
+      else
+        want=$(npm view "$pkg" version 2>/dev/null | tail -1 || true)
+        [ -n "$want" ] || want=latest   # registry unreachable: still try a normal upgrade
+      fi
       if [ -n "$have" ] && [ "$have" = "$want" ]; then
-        echo "[terminal] $bin is up to date ($have)"; return 0
+        echo "[terminal] $bin is at the wanted version ($have)"; return 0
       fi
       echo "[terminal] $bin: ${have:-not installed} -> $want"
       if ! npm install -g --allow-scripts="$allow" "$pkg@$want" >/tmp/$bin-update.log 2>&1 \
@@ -404,11 +415,12 @@ boot() {
       echo "[terminal] $bin version: $("$bin" --version 2>/dev/null | head -1 || echo missing)"
     }
     ensure_latest opencode @opencode/cli @opencode/cli
-    ensure_latest 9router 9router 9router
+    ensure_latest 9router 9router 9router "$NINEROUTER_VERSION"
   '
   # Start the 9router gateway once per boot, detached from any terminal session. Its database,
   # dashboard password and provider keys live in the persisted ~/.9router, so it comes back with
-  # the same configuration. --skip-update leaves version management to ensure_latest above.
+  # the same configuration. --skip-update keeps 9router itself from self-updating; the pinned
+  # version above (NINEROUTER_VERSION, default 0.5.128) is the only one ever installed.
   docker exec -d -u $CUSER -e HOME="/home/$CUSER" $CNAME bash -lc '
     # Match the installed node script path, not the word "9router" in this command line (pgrep
     # would otherwise find this very shell and skip the launch).
@@ -438,9 +450,24 @@ boot() {
     router_gateway_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
     docker cp "$here/router-gateway.js" "$CNAME:/tmp/router-gateway.js" >/dev/null
     docker exec -u root "$CNAME" chmod 644 /tmp/router-gateway.js
+    # 9router >= 0.5.128 demands its own API key for proxied /v1/* requests (any
+    # X-Forwarded-For makes a request "remote" to it). Provision one dedicated key
+    # ("gateway-public") in 9router's own database -- the DB file is bind-mounted on the host,
+    # and a key inserted while 9router runs is honoured immediately -- and let the gateway
+    # present it upstream after authenticating callers with TTYD_PASS. The key is never logged.
+    local router_upstream_key=""
+    if [ -f "$STATE_DIR/persist/9router/db/data.sqlite" ]; then
+      router_upstream_key=$(python3 "$here/router-upstream-key.py" \
+        "$STATE_DIR/persist/9router/db/data.sqlite" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)
+      case "$router_upstream_key" in sk-????????????????????????????????) ;; *) router_upstream_key="";; esac
+    fi
+    if [ -n "$router_upstream_key" ]; then log "9router gateway upstream key ready (dedicated gateway-public key)"
+    else log "WARNING: dedicated 9router gateway key unavailable; gateway will present no upstream key"; fi
     docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN="$TTYD_PASS" \
+      -e ROUTER_UPSTREAM_KEY="$router_upstream_key" \
       -e ROUTER_GATEWAY_PORT="$ROUTER_GATEWAY_PORT" -e ROUTER_UPSTREAM_PORT=20128 \
       "$CNAME" bash -lc 'exec node /tmp/router-gateway.js >>/tmp/router-gateway.log 2>&1'
+    unset router_upstream_key
     if [ -n "$router_gateway_ip" ]; then
       local router_try=0
       while [ "$router_try" -lt 15 ]; do
@@ -1173,10 +1200,12 @@ NGX
 # replays prompts or other terminal input. The helper keeps all nested tmux quoting out of ttyd.
 snapshot_sessions() {
   local here
-  [ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null || true)" = true ] || return 0
+  # Every docker call here is time-bounded: an unbounded inspect/cp once wedged an autosave (and
+  # then the final save) until GitHub killed the whole job at the 6h cap.
+  [ "$(timeout 10 docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null || true)" = true ] || return 0
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if ! docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null 2>&1 \
-      || ! docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh >/dev/null 2>&1 \
+  if ! timeout 15 docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null 2>&1 \
+      || ! timeout 10 docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh >/dev/null 2>&1 \
       || ! timeout 15 docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
         bash /tmp/terminal-tmux.sh snapshot "$TERM_SLOTS"; then
     log "WARNING: could not capture terminal session state; saving the remaining files anyway"
@@ -1195,7 +1224,9 @@ final() {   # usage: final [fromhold]
   # Stop the desktop and remove its host firewall rules before the state archive is written.
   bash "$(dirname "${BASH_SOURCE[0]}")/desktop.sh" stop >/dev/null 2>&1 || true
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
-  if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 save; then
+  # Bound the save itself (in a child process group) so no single wedged step can eat the whole
+  # step timeout and lose the final snapshot without a clean failure.
+  if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 timeout "${SAVE_TIMEOUT:-600}" bash "$0" save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
     echo "::notice title=State saved::Final snapshot uploaded successfully — the next run will continue from it."
     { echo "### State saved successfully"; echo "Final snapshot uploaded and verified; the next run restores from it. No action needed."; } \
@@ -1221,7 +1252,23 @@ hold() {
     elif [ $(( $(date +%s) - last )) -ge "$SAVE_EVERY" ]; then want=1; fi
     if [ "$want" = 1 ]; then
       setsid bash "$0" save & spid=$!        # own process group, so Cancel can kill the whole save pipeline
-      wait "$spid" || log "autosave reported a problem (details above) — the next autosave will retry"
+      # Poll instead of one unbounded wait: a wedged autosave must never carry the session past its
+      # deadline (or the job's 6h cap), because the final save and the chained next run depend on
+      # this loop reaching the deadline. The last verified snapshot stays intact either way.
+      local save_started=$(date +%s)
+      while kill -0 "$spid" 2>/dev/null; do
+        sleep 2 & wait $! || true
+        [ "$stop" = 0 ] || break
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+          log "autosave still running at the session deadline; stopping it so the final save can run"
+          terminate_group "$spid"; break
+        fi
+        if [ $(( $(date +%s) - save_started )) -ge "${SAVE_MAX_SECONDS:-900}" ]; then
+          log "autosave exceeded ${SAVE_MAX_SECONDS:-900}s; terminating it (previous snapshot intact)"
+          terminate_group "$spid"; break
+        fi
+      done
+      wait "$spid" 2>/dev/null || log "autosave reported a problem (details above) — the next autosave will retry"
       spid=""; last=$(date +%s)
     fi
   done

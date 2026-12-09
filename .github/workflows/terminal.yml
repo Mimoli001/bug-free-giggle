@@ -20,8 +20,10 @@
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
 #            (optional pins, default latest for each CLI). DESKTOP_IMAGE pins Selkies; optional
 #            DESKTOP_FRAMERATE and DESKTOP_VIDEO_BITRATE tune its software-encoded stream.
-#            opencode (@opencode/cli) and 9router are NOT pinned: every boot compares the installed
-#            version with npm and upgrades when missing or behind.
+#            opencode (@opencode/cli) follows npm latest, but 9router is PINNED to
+#            NINEROUTER_VERSION (default 0.5.128, the tested version): boot installs exactly that
+#            version and 9router runs with --skip-update, so it never updates on its own. Raise
+#            the pin deliberately only after re-testing the gateway against the new release.
 #            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
 #            GitHub CLI config (~/.config/gh) are part of the state snapshot, so logins, provider
 #            keys and settings survive a reboot / a new run of this action.
@@ -33,6 +35,9 @@
 # 9router is available as an OpenAI-compatible API at https://linux.mezd.ir/v1 with Bearer
 # TTYD_PASS. A separate gateway (not a 9router patch) keeps disconnected requests running,
 # coalesces identical POSTs and replays successful responses, including SSE, for 10 minutes.
+# Because 9router >= 0.5.128 treats X-Forwarded-For requests as remote and demands its own API
+# key, the gateway strips forwarding headers upstream and boot provisions a dedicated
+# "gateway-public" key in 9router's database for it to present (never printed, never committed).
 # Terminal restore is state-based: each slot keeps its cwd; slots actually running opencode reopen
 # an idle TUI there, and other slots reopen a shell. Prompts/running requests are never replayed.
 # /desktop is a token-protected Selkies LXQt session (WebSocket transport). Its home and /workspaces
@@ -77,6 +82,7 @@ jobs:
       GIT_PAT: ${{ secrets.GIT_PAT }}
       GIT_NAME: ${{ vars.GIT_NAME }}
       GIT_EMAIL: ${{ vars.GIT_EMAIL }}
+      NINEROUTER_VERSION: ${{ vars.NINEROUTER_VERSION }}
       CLAUDE_CODE_VERSION: ${{ vars.CLAUDE_CODE_VERSION }}
       CODEX_VERSION: ${{ vars.CODEX_VERSION }}
       QODER_VERSION: ${{ vars.QODER_VERSION }}
@@ -184,10 +190,11 @@ jobs:
         timeout-minutes: 1
         run: bash .github/terminal/disk.sh reclaim || true
 
-      # GitHub force-kills everything 5 minutes after a Cancel; keep our own limit below that.
+      # The save subprocess is itself bounded (SAVE_TIMEOUT, default 600s); give the step room
+      # for a large state upload after a job timeout. A manual Cancel still force-kills sooner.
       - name: Final save
         if: always() && steps.hold.outputs.saved != 'true'
-        timeout-minutes: 4
+        timeout-minutes: 15
         run: bash .github/terminal/terminal.sh final
 
       - name: Continue in a fresh run

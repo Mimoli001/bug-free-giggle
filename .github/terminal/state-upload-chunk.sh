@@ -11,8 +11,12 @@ esac
 
 # Waiting before reading stdin applies backpressure to split. The active files are the shared
 # pool counters; each helper exits after spawning its upload, while the uploader cleans itself.
-while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "$MAX_UPLOADS" ]; do
+# Bounded: a worker killed without its cleanup trap would otherwise leave a stale .active file
+# and wedge every later chunk (and therefore the whole save) forever.
+waited=0
+while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "$MAX_UPLOADS" ] && [ "$waited" -lt 900 ]; do
   sleep 0.2
+  waited=$((waited + 1))
 done
 
 cat > "$FILE"

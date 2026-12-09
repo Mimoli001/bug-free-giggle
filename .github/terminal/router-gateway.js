@@ -20,6 +20,7 @@ const PORT = Number(process.env.ROUTER_GATEWAY_PORT || 20129);
 const UPSTREAM_HOST = process.env.ROUTER_UPSTREAM_HOST || '127.0.0.1';
 const UPSTREAM_PORT = Number(process.env.ROUTER_UPSTREAM_PORT || 20128);
 const TOKEN = String(process.env.ROUTER_TOKEN || '');
+const UPSTREAM_KEY = String(process.env.ROUTER_UPSTREAM_KEY || '').trim();
 const CACHE_TTL_MS = Number(process.env.ROUTER_CACHE_TTL_MS || 10 * 60 * 1000);
 const UPSTREAM_TIMEOUT_MS = Number(process.env.ROUTER_UPSTREAM_TIMEOUT_MS || 15 * 60 * 1000);
 const MAX_REQUEST_BYTES = Number(process.env.ROUTER_MAX_REQUEST_BYTES || 32 * 1024 * 1024);
@@ -44,11 +45,19 @@ const hopByHop = new Set([
 const skipRequestHeaders = new Set([
   ...hopByHop,
   'accept-encoding', // always normalised to identity below
-  'authorization',
+  'authorization',   // replaced below with the dedicated upstream key when one is provisioned
   'content-length',
   'cookie',
   'expect',
   'host',
+  // 9router >= 0.5.128 treats any X-Forwarded-For/X-Real-IP as a proxied ("remote") request and
+  // then demands a 9router API key for /v1/*. This gateway is the trusted local peer and has
+  // already authenticated the caller with ROUTER_TOKEN, so forwarding headers must not leak
+  // upstream. Origin is dropped for the same reason (its non-loopback hostname disables
+  // 9router's local-peer bypass) and to keep cache keys free of per-caller noise.
+  'origin',
+  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-proto', 'x-forwarded-server',
+  'x-real-ip',
   // Request IDs must not disable replay/coalescing or get replayed from another caller's response.
   'baggage', 'b3', 'cdn-loop', 'cf-ray', 'cf-request-id', 'traceparent', 'tracestate',
   'x-amzn-trace-id', 'x-correlation-id', 'x-request-id', 'x-vercel-id',
@@ -139,6 +148,13 @@ function upstreamHeaders(req, body) {
   headers.host = `${UPSTREAM_HOST}:${UPSTREAM_PORT}`;
   headers['accept-encoding'] = 'identity';
   headers['content-length'] = String(body.length);
+  if (UPSTREAM_KEY) {
+    // The caller authenticated to this gateway with ROUTER_TOKEN (TTYD_PASS). Upstream, present
+    // the dedicated 9router API key provisioned for this gateway ("gateway-public") so requests
+    // keep working when 9router requires an API key for remote/proxied access. The key is a
+    // constant for every caller, so it does not need to be part of the cache key.
+    headers.authorization = `Bearer ${UPSTREAM_KEY}`;
+  }
   return headers;
 }
 
