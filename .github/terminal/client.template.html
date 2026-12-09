@@ -558,11 +558,17 @@ function installRTL(term) {
   });
 
   function measure() {
-    if (cellW > 0 && cellCols === term.cols && cellFs === term.options.fontSize) return;
     const w = rows ? rows.getBoundingClientRect().width : 0;
-    if (w > 0 && term.cols > 0) {
-      cellW = w / term.cols; cellCols = term.cols; cellFs = term.options.fontSize;
-    }
+    if (!w || !term.cols) return;
+    const live = w / term.cols;
+    // Re-measure whenever the live cell width drifts from the cached one, not only on cols/font
+    // change: right after fit() on a previously-hidden terminal the JS cols are already new
+    // while the renderer's pixel width still reflects the old (80-col) layout for a frame.
+    // Caching that stale quotient froze every Persian span at ~80/newCols of its true width
+    // until a reload as the boot-visible tab (the tab-switch garbling bug).
+    if (cellW > 0 && cellCols === term.cols && cellFs === term.options.fontSize &&
+        Math.abs(live - cellW) / live < 0.02) return;
+    cellW = live; cellCols = term.cols; cellFs = term.options.fontSize;
   }
 
   function fixSpan(sp) {
@@ -593,9 +599,13 @@ function installRTL(term) {
     busy = true;
     try {
       for (const row of rows.children)
-        for (const sp of row.children)
-          if (!sp.classList.contains("rtl") && !sp.classList.contains("rtl-in") &&
-              RTL_CH.test(sp.textContent)) fixSpan(sp);
+        for (const sp of row.children) {
+          if (sp.classList.contains("rtl-in") || !RTL_CH.test(sp.textContent)) continue;
+          // Re-fix spans whose stamped width no longer matches the (corrected) cell width:
+          // spans fixed against a stale measure stay wrong forever otherwise.
+          const want = cellsOf(sp.textContent) * cellW;
+          if (!sp.classList.contains("rtl") || Math.abs((parseFloat(sp.style.width) || 0) - want) > 1) fixSpan(sp);
+        }
     } finally { busy = false; obs.takeRecords(); }
   }
 
@@ -631,18 +641,62 @@ function scheduleFit(slot) {
   if (!fitRaf) fitRaf = rAF(() => {
     const q = [...fitQueue]; fitQueue.clear(); fitRaf = 0;
     for (const s of q) fitSlot(s);
+    syncHiddenGeometry();
   });
+}
+
+// Hidden terminals can never be fitted (clientWidth=0), so they sit at stale geometry while
+// hidden. Sync them to the visible pane's fitted geometry (exactified by fitSlot the moment
+// they are shown; in split mode this is the paneA approximation until then). Called from every
+// path that changes the visible geometry: layout, window resize (RO), and font changes.
+function syncHiddenGeometry() {
+  const ref = terms.get(paneA);
+  if (!ref || !(ref.term.cols > 0)) return;
+  for (const t of terms.values()) {
+    if (t === ref || t.wrap.classList.contains("show")) continue;
+    if (t.term.cols !== ref.term.cols || t.term.rows !== ref.term.rows) {
+      try { t.term.resize(ref.term.cols, ref.term.rows); } catch (e) {}
+    }
+  }
+}
+
+// Explicit size sync to ttyd: term.onResize only fires on change while the socket is open, so
+// a terminal shown after its geometry was settled while hidden (boot restore, frozen resume,
+// fit racing the handshake) would otherwise keep the pane app at its stale size.
+function sendSize(t) {
+  const ws = t && t.ws;
+  if (!ws || ws.readyState !== 1 || frozen) return;
+  try { ws.send(enc.encode("1" + JSON.stringify({ columns: t.term.cols, rows: t.term.rows }))); } catch (e) {}
+}
+function sendShownSizes() {
+  if (paneA) sendSize(terms.get(paneA));
+  if (paneB) sendSize(terms.get(paneB));
 }
 
 function fitSlot(slot) {
   const t = slot ? terms.get(slot) : null;
   if (!t || t.closed || !t.wrap.classList.contains("show")) return;
   if (!t.wrap.clientWidth || !t.wrap.clientHeight) return;
-  try { t.fit.fit(); } catch (e) {}
+  try {
+    if (t.fit.proposeDimensions() === undefined) {
+      // Pinned FitAddon silently no-ops while the char size is still 0x0 (terminal opened
+      // hidden; DOM-fallback measure in browsers without canvas font metrics). A same-size
+      // resize makes xterm core re-measure; retry the fit a bounded number of times.
+      try { t.term.resize(t.term.cols, t.term.rows); } catch (e) {}
+      if ((t.fitRetries || 0) < 3) { t.fitRetries = (t.fitRetries || 0) + 1; scheduleFit(slot); }
+    } else {
+      t.fitRetries = 0;
+      t.fit.fit();
+    }
+  } catch (e) {}
   rAF(() => {
     if (t.closed || !t.wrap.classList.contains("show")) return;
     try { t.term.refresh(0, Math.max(0, t.term.rows - 1)); } catch (e) {}
+    sendSize(t);
     if (t.rtl) t.rtl.fix();
+    // One more frame for the RTL fix: the renderer's pixel width settles a frame after fit(),
+    // and measure() must sample THAT width (see installRTL measure).
+    rAF(() => { if (!t.closed && t.wrap.classList.contains("show") && t.rtl) t.rtl.fix(); });
   });
 }
 
@@ -703,6 +757,7 @@ function openWS(t, token) {
     ws.send(enc.encode(JSON.stringify({
       AuthToken: token, columns: t.term.cols, rows: t.term.rows,
     })));
+    sendSize(t); // no-op duplicate if unchanged; covers a fit that raced the handshake
   };
   ws.onmessage = ev => {
     if (t.ws !== ws) return;
@@ -798,6 +853,15 @@ function openSlot(slot) {
   else paneA = slot;
   active = slot;
   noteTouched(slot);
+
+  // A slot opened while another is visible (boot restoring several terminals): this wrap is
+  // still display:none, so it can never be fitted before connect() — its AuthToken would carry
+  // xterm's 80x24 defaults and ttyd/tmux would start at the wrong size. Borrow the visible
+  // sibling's fitted geometry as the starting point; layout()/fit exactifies it on first show.
+  if (!t.wrap.clientWidth) {
+    const sib = [...terms.values()].find(x => x !== t && x.wrap.classList.contains("show") && x.term.cols > 0);
+    if (sib) { try { t.term.resize(sib.term.cols, sib.term.rows); } catch (e) {} }
+  }
 
   connect(t);
   layout();
@@ -1018,7 +1082,11 @@ function layout() {
   $("#mCloseOthers").disabled = terms.size < 2;
   document.title = active ? "Terminal " + active : "Terminal";
   persist();
-  rAF(() => { fitSlot(paneA); fitSlot(paneB); });
+  rAF(() => {
+    fitSlot(paneA); fitSlot(paneB);
+    syncHiddenGeometry();
+    sendShownSizes();
+  });
 }
 
 function nearestOther(slot) {
@@ -1193,7 +1261,7 @@ function setFont(f) {
   store.set("fs", font);
   $("#fsVal").textContent = font;
   for (const t of terms.values()) t.term.options.fontSize = font;
-  rAF(() => { fitSlot(paneA); fitSlot(paneB); });
+  rAF(() => { fitSlot(paneA); fitSlot(paneB); syncHiddenGeometry(); sendShownSizes(); });
 }
 
 /* ---------------------------------------------------------------- hud ui */
@@ -1547,6 +1615,17 @@ $("#mCopy").addEventListener("click", () => {
 $("#fsMinus").addEventListener("click", () => setFont(font - 1));
 $("#fsPlus").addEventListener("click", () => setFont(font + 1));
 
+$("#settings").addEventListener("keydown", ev => {
+  // Focus trap for the modal (role=dialog aria-modal): Tab cycles inside the card instead of
+  // reaching the top bar / xterm textareas behind the overlay.
+  if (ev.key !== "Tab") return;
+  const f = [...$("#settings").querySelectorAll("button, input, select, textarea, [tabindex]")]
+    .filter(el => !el.disabled && el.offsetParent !== null);
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+});
 $("#mSettings").addEventListener("click", () => { closeMenu(); openSettings(); });
 $("#setClose").addEventListener("click", closeSettings);
 $("#settings").addEventListener("click", ev => {
@@ -1564,6 +1643,7 @@ document.addEventListener("visibilitychange", () => {
   if (frozen) { probeNext(true); return; }
   hudTimeTick();
   if (hud.stats) statsTick();
+  fitSlot(paneA); fitSlot(paneB); // returning to the tab: refit in case the viewport moved meanwhile
 });
 
 document.addEventListener("mousedown", ev => {

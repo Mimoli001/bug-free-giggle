@@ -217,11 +217,15 @@ function connectTarget(port, secure, cb) {
       timeout: 10000,
     });
     let done = false;
+    // tls.connect's `timeout` option only emits 'timeout' (it neither errors nor destroys), and
+    // a TCP-accepting-but-silent listener would otherwise leak the whole socket chain forever.
+    const handshakeTimer = setTimeout(() => finish(new Error('TLS handshake timed out')), 10000);
     const finish = err => {
       if (done) return;
       done = true;
+      clearTimeout(handshakeTimer);
       secureSocket.removeListener('error', onError);
-      if (err) { secureSocket.destroy(); return cb(err); }
+      if (err) { secureSocket.destroy(); try { socket.destroy(); } catch {} return cb(err); }
       cb(null, secureSocket);
     };
     const onError = err => finish(err);
@@ -386,7 +390,8 @@ function rewriteCookie(value, port, secure, secureOuter) {
       hadPath = true;
       let p = eq < 0 ? '/' : part.slice(eq + 1).trim();
       const prefix = routePrefix(port, secure);
-      if (!p.startsWith(prefix)) {
+      if (p === prefix.slice(0, -1)) p = prefix; // Path exactly equal to the prefix (no trailing slash)
+      else if (!p.startsWith(prefix)) {
         p = prefix + p.replace(/^\//, '');
         if (!p) p = prefix;
       }
@@ -406,7 +411,10 @@ function buildRequestHeaders(req, port, secure, upgrade) {
   const targetProto = secure ? 'https' : 'http';
   for (const [key, value] of Object.entries(req.headers)) {
     const k = key.toLowerCase();
-    if (hopByHop.has(k) || k === 'host' || k === 'accept-encoding' || k === 'cookie') continue;
+    // 'authorization' carries the nginx Basic credentials for THIS origin (the terminal
+    // password); never forward it to a local app, which may log headers. App-level auth goes
+    // through its own forms/tokens, not this header.
+    if (hopByHop.has(k) || k === 'host' || k === 'accept-encoding' || k === 'cookie' || k === 'authorization') continue;
     headers[k] = value;
   }
   if (upgrade && req.headers.upgrade) headers.upgrade = req.headers.upgrade;
@@ -439,6 +447,7 @@ function buildRequestHeaders(req, port, secure, upgrade) {
 }
 
 function proxyError(res, code, message, port) {
+  if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) { try { res.destroy(); } catch {} return; }
   const safePort = validPort(port) ? port : '';
   const body = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -463,18 +472,24 @@ function collectResponse(up, max, cb, res) {
   let size = 0;
   let done = false;
   const onResClose = () => { up.destroy(); finish(new Error('client disconnected')); };
-  const finish = (err, buf) => {
+  const finish = (err, buf, buffered) => {
     if (done) return;
     done = true;
     up.removeListener('data', onData);
     up.removeListener('end', onEnd);
     up.removeListener('error', onError);
     if (res) res.removeListener('close', onResClose);
-    cb(err, buf);
+    cb(err, buf, buffered);
   };
   const onData = chunk => {
     size += chunk.length;
-    if (size > max) { up.destroy(); return finish(new Error('response too large')); }
+    if (size > max) {
+      // Overflow is not fatal: pause the upstream and hand the buffered prefix back so the
+      // caller can stream the rest unrewritten instead of failing a chunked >12MiB body with 502.
+      up.pause();
+      chunks.push(chunk);
+      return finish(null, null, chunks);
+    }
     chunks.push(chunk);
   };
   const onEnd = () => finish(null, Buffer.concat(chunks));
@@ -485,18 +500,19 @@ function collectResponse(up, max, cb, res) {
   if (res) res.once('close', onResClose);
 }
 
-const MAX_DECODED = 64 * 1024 * 1024;
+// Async decompression capped at MAX_TEXT: the *Sync variants (and a 64MiB cap) froze the shared
+// event loop for every other proxied request while a compressible body expanded.
 function decodeBody(buf, encoding) {
-  const enc = String(encoding || '').toLowerCase();
-  if (!enc || enc === 'identity') return buf;
-  // Hard decompression cap: the compressed-size limit alone does not bound a gzip bomb.
-  const opts = { maxOutputLength: MAX_DECODED };
-  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf, opts);
-  if (enc === 'deflate') {
-    try { return zlib.inflateSync(buf, opts); } catch { return zlib.inflateRawSync(buf, opts); }
-  }
-  if (enc === 'br') return zlib.brotliDecompressSync(buf, opts);
-  throw new Error('unsupported encoding ' + enc);
+  return new Promise((resolve, reject) => {
+    const enc = String(encoding || '').toLowerCase();
+    if (!enc || enc === 'identity') { resolve(buf); return; }
+    const opts = { maxOutputLength: MAX_TEXT };
+    const cb = (e, out) => (e ? reject(e) : resolve(out));
+    if (enc === 'gzip' || enc === 'x-gzip') zlib.gunzip(buf, opts, cb);
+    else if (enc === 'deflate') zlib.inflate(buf, opts, (e, out) => (e ? zlib.inflateRaw(buf, opts, cb) : cb(null, out)));
+    else if (enc === 'br') zlib.brotliDecompress(buf, opts, cb);
+    else reject(new Error('unsupported encoding ' + enc));
+  });
 }
 
 function handleResponse(req, res, up, info) {
@@ -537,14 +553,35 @@ function handleResponse(req, res, up, info) {
     return;
   }
 
-  collectResponse(up, MAX_TEXT, (err, raw) => {
+  collectResponse(up, MAX_TEXT, async (err, raw, buffered) => {
+   try {
+    if (buffered) {
+      // Body exceeded the rewrite budget mid-stream: send the original headers (content-encoding
+      // kept, no content-length) and pipe the rest unrewritten instead of failing it.
+      if (res.destroyed || res.writableEnded) { try { up.destroy(); } catch {} return; }
+      delete headers['content-length'];
+      try { res.writeHead(up.statusCode || 200, headers); } catch { try { up.destroy(); } catch {} return; }
+      for (const c of buffered) res.write(c);
+      up.on('error', () => { try { res.destroy(); } catch {} });
+      res.on('close', () => { if (!up.destroyed) up.destroy(); });
+      up.pipe(res);
+      return;
+    }
     if (err) {
       proxyError(res, 502, 'The local app sent a response that could not be read: ' + err.message, port);
       return;
     }
     let body = raw;
-    try { body = decodeBody(raw, up.headers['content-encoding']); }
-    catch (e) { proxyError(res, 502, 'The local app used an unsupported compression: ' + e.message, port); return; }
+    try { body = await decodeBody(raw, up.headers['content-encoding']); }
+    catch (e) {
+      // Undecodable or over the decode cap: serve the original compressed bytes unrewritten
+      // rather than failing a readable response.
+      if (res.destroyed || res.writableEnded) return;
+      headers['content-length'] = raw.length;
+      res.writeHead(up.statusCode || 200, headers);
+      res.end(raw);
+      return;
+    }
     // Decode with the declared charset (legacy apps may serve windows-1252 etc.), then re-encode
     // as UTF-8 for the rewritten body and say so in the header.
     const ctype = String(type || '');
@@ -562,6 +599,12 @@ function handleResponse(req, res, up, info) {
     headers['content-length'] = out.length;
     res.writeHead(up.statusCode || 200, headers);
     res.end(out);
+   } catch (e) {
+    // A throw here (e.g. writeHead rejecting an upstream header value) must fail THIS response,
+    // not reject into the process-wide handler and leave the client hanging.
+    if (!res.headersSent && !res.destroyed && !res.writableEnded) proxyError(res, 502, 'The local app response could not be proxied: ' + e.message, port);
+    else { try { res.destroy(); } catch {} }
+   }
   }, res);
 }
 
@@ -592,7 +635,12 @@ function proxyRequest(req, res, port, secure, targetPath, query) {
         headers,
         agent,
         timeout: 120000,
-      }, up => handleResponse(req, res, up, { port, secure, secureOuter }));
+      }, up => {
+        // The 120s timeout bounds connect/first-response only: Node's request timeout is socket
+        // inactivity, so leaving it armed would kill long-idle SSE/long-poll streams mid-flight.
+        upstream.setTimeout(0);
+        handleResponse(req, res, up, { port, secure, secureOuter });
+      });
       upstream.on('timeout', () => upstream.destroy(new Error('upstream timed out')));
     } catch (e) {
       try { socket.destroy(); } catch {}
@@ -666,6 +714,15 @@ function fallbackTarget(req) {
 }
 
 /* ------------------------------------------------------------------ HTTP server */
+
+// Last-resort guards (as in router-gateway): one bad socket/request must not kill the proxy
+// for every later request until the next runner.
+process.on('uncaughtException', error => {
+  console.error('[browser] uncaughtException (continuing): ' + (error && error.stack || error));
+});
+process.on('unhandledRejection', error => {
+  console.error('[browser] unhandledRejection (continuing): ' + (error && error.stack || error));
+});
 
 const server = http.createServer((req, res) => {
   // CONNECT would need explicit tunnel handling in the HTTP client below; reject it (and TRACE)

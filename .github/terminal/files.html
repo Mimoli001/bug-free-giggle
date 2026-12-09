@@ -581,7 +581,13 @@ function visibleEntries() {
     const ad = a.type === 'dir' ? 0 : 1, bd = b.type === 'dir' ? 0 : 1;
     if (ad !== bd) return ad - bd;
     let r = 0;
-    if (key === 'size') r = (a.size || 0) - (b.size || 0);
+    if (key === 'size') {
+      // Unknown sizes (null: unscannable/huge folder, external link) sort LAST in both
+      // directions instead of masquerading as 0 B.
+      const an = a.size === null || a.size === undefined, bn = b.size === null || b.size === undefined;
+      if (an || bn) return an && bn ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) : (an ? 1 : -1);
+      r = a.size - b.size;
+    }
     else if (key === 'mtime') r = (a.mtime || 0) - (b.mtime || 0);
     else r = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
     return r * dir;
@@ -723,6 +729,7 @@ async function load(path, opts = {}) {
     if (seq !== loadSeq) return; // a newer navigation superseded this response
     state.cwd = data.path;
     state.entries = data.entries;
+    if (data.truncated) toast('This folder has more than 10,000 entries; showing only the first 10,000.', 'err');
     state.selected.clear();
     state.anchor = null;
     store.set('files.cwd', state.cwd);
@@ -822,22 +829,41 @@ async function newFile() {
     openEditorAt(p, name.split('/').pop());
   } catch (e) { toast(e.message, 'err'); }
 }
+let saveInFlight = null;
+let saveSeq = 0;
 async function saveEditor() {
   if (!state.editor) return;
+  const mySeq = ++saveSeq;
+  // Serialize saves: a second Ctrl+S waits for the first, then saves the CURRENT text with the
+  // hash the first save returned. Without this, saves race and the slower older one can finish
+  // last, silently overwriting newer content and resetting the dirty/hash state to stale values.
+  if (saveInFlight) {
+    try { await saveInFlight; } catch {}
+    if (mySeq !== saveSeq || !state.editor) return; // superseded by a newer save, or editor closed/replaced
+  }
   const t = $('#eText');
   const sent = t.value; // mark exactly what was sent as saved, not whatever was typed since
-  try {
-    const r = await api('/api/write?path=' + enc(state.editor.path), {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: sent, baseHash: state.editor.hash || null }),
-    });
-    editorOriginal = sent;
-    if (r && r.hash) state.editor.hash = r.hash;
-    $('#editor').classList.toggle('dirty', t.value !== editorOriginal);
-    toast('Saved', 'ok');
-  } catch (e) { toast(e.message, 'err'); }
+  const ed = state.editor;
+  const task = (async () => {
+    try {
+      const r = await api('/api/write?path=' + enc(ed.path), {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: sent, baseHash: ed.hash || null }),
+      });
+      if (mySeq === saveSeq && state.editor === ed) {
+        editorOriginal = sent;
+        if (r && r.hash) ed.hash = r.hash;
+        $('#editor').classList.toggle('dirty', t.value !== editorOriginal);
+      }
+      if (mySeq === saveSeq) toast('Saved', 'ok');
+    } catch (e) { if (mySeq === saveSeq && state.editor === ed) toast(e.message, 'err'); }
+  })();
+  saveInFlight = task;
+  try { await task; }
+  finally { if (saveInFlight === task) saveInFlight = null; }
 }
 async function closeEditor() {
+  if (saveInFlight) { try { await saveInFlight; } catch {} }
   if ($('#editor').classList.contains('dirty')) {
     const ok = await dialog({ title: 'Discard changes?', body: 'You have unsaved edits in this file.', ok: 'Discard', danger: true });
     if (!ok) return;

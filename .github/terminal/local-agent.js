@@ -123,8 +123,7 @@ function parseProcNet(file, v6) {
 
 let portsWaiters = null;
 function listPorts(cb) {
-  const now = Date.now();
-  if (now - portsCache.at < 1500) return cb(null, portsCache.value);
+  if (Date.now() - portsCache.at < 1500) return cb(null, portsCache.value);
   // Share one in-flight scan between concurrent callers instead of spawning `ss` per request.
   if (portsWaiters) { portsWaiters.push(cb); return; }
   portsWaiters = [cb];
@@ -149,7 +148,7 @@ function listPorts(cb) {
       const name = String(p.process || '').toLowerCase().replace(/\.exe$/, '');
       return !name || !EXCLUDE_PROCESSES.has(name);
     });
-    portsCache = { at: now, value: list };
+    portsCache = { at: Date.now(), value: list }; // timestamp at completion, or a slow scan is stale on arrival
     const cbs = portsWaiters; portsWaiters = null;
     for (const w of cbs) w(null, list);
   });

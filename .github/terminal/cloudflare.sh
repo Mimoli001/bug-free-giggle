@@ -121,8 +121,20 @@ log "ingress set: $HOST -> http://127.0.0.1:$ORIGIN_PORT"
 
 # ---- 4. DNS: proxied CNAME  host -> <tunnel-id>.cfargotunnel.com
 TARGET="$TUNNEL_ID.cfargotunnel.com"
-r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$(urienc "$HOST")&per_page=100") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
 have=""
+# Collect ALL pages first, mutate afterwards: deleting while paging shifts offsets and can
+# skip records on later pages.
+records=""
+page=1
+while :; do
+  r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$(urienc "$HOST")&per_page=100&page=$page") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
+  count=$(printf %s "$r" | jq -r '.result | length' 2>/dev/null || echo 0)
+  records="${records}$(printf %s "$r" | jq -r '.result[] | [.id,.type,.content,(.proxied|tostring)] | @tsv')
+"
+  [ "$count" -lt 100 ] && break
+  page=$((page + 1))
+  [ "$page" -le 20 ] || break
+done
 while IFS=$'\t' read -r rid rtype rcontent rproxied; do
   [ -n "$rid" ] || continue
   if [ "$rtype" = CNAME ] && [ -z "$have" ]; then
@@ -132,12 +144,19 @@ while IFS=$'\t' read -r rid rtype rcontent rproxied; do
         || die "cannot update the CNAME for $HOST"
       log "DNS CNAME updated"
     else log "DNS CNAME already correct"; fi
-  elif [ "$rtype" = A ] || [ "$rtype" = AAAA ] || [ "$rtype" = CNAME ]; then
-    # a CNAME cannot coexist with A/AAAA on the same name
+  elif [ "$rtype" != CNAME ]; then
+    # A CNAME cannot coexist with ANY other record type on this (script-managed) hostname;
+    # leaving e.g. a TXT behind would make the create below fail opaquely.
     cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the conflicting $rtype record on $HOST"
     log "removed conflicting $rtype record on $HOST"
+  else
+    # duplicate CNAME beyond the first
+    cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the duplicate CNAME on $HOST"
+    log "removed duplicate CNAME record on $HOST"
   fi
-done < <(printf %s "$r" | jq -r '.result[] | [.id,.type,.content,(.proxied|tostring)] | @tsv')
+done <<EOF
+$records
+EOF
 if [ -z "$have" ]; then
   cf POST "/zones/$ZONE_ID/dns_records" \
     --data "$(jq -nc --arg n "$HOST" --arg c "$TARGET" '{type:"CNAME",name:$n,content:$c,proxied:true,ttl:1,comment:"managed by terminal workflow"}')" >/dev/null \

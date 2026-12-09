@@ -329,7 +329,8 @@
       if (key === 'path') {
         hadPath = true;
         var p = eq < 0 ? '/' : part.slice(eq + 1).trim();
-        if (p.indexOf(PREFIX) !== 0) p = PREFIX + p.replace(/^\//, '');
+        if (p === PREFIX.slice(0, -1)) p = PREFIX; // Path exactly equal to the prefix (no trailing slash)
+        else if (p.indexOf(PREFIX) !== 0) p = PREFIX + p.replace(/^\//, '');
         if (!p) p = PREFIX;
         out.push('Path=' + p);
         continue;

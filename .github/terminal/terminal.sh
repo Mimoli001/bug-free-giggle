@@ -24,7 +24,7 @@ ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in fron
 # built and tested against 0.5.128, and a silent npm upgrade once changed its remote-API auth
 # behaviour under us. Override only deliberately, via the NINEROUTER_VERSION repo variable.
 NINEROUTER_VERSION="${NINEROUTER_VERSION:-0.5.128}"
-case "$NINEROUTER_VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) NINEROUTER_VERSION=0.5.128;; esac
+[[ "$NINEROUTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || NINEROUTER_VERSION=0.5.128
 TERM_SLOTS="${TERM_SLOTS:-6}"                    # independent terminals offered by the UI (1..12)
 LIVE_BRANCH=terminal-live                        # tiny public pointer so a frozen page can find the next quick tunnel
 LIVE_FILE=current.json
@@ -45,6 +45,7 @@ case "$TERM_SLOTS" in ''|*[!0-9]*) TERM_SLOTS=6;; esac
 [ "$TERM_SLOTS" -ge 1 ] && [ "$TERM_SLOTS" -le 12 ] || TERM_SLOTS=6
 
 mkdir -p "$WORK"
+chmod 700 "$WORK" 2>/dev/null || true   # $WORK holds credential-bearing nginx/auth files (see boot)
 enc() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_PASSPHRASE "$@"; }
 dec() { enc -d "$@"; }
 log() { echo "[terminal] $*"; }
@@ -58,8 +59,13 @@ unset _pass_raw
 need() { command -v "$1" >/dev/null || { $SUDO apt-get update -qq && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq "$2"; }; }
 notify() {  # optional Telegram message (keeps the URL out of public logs)
   [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ] || return 0
-  curl -fsS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-    --data-urlencode "chat_id=$TG_CHAT_ID" --data-urlencode "text=$1" >/dev/null || true
+  # Token via a mode-600 curl config file, not argv (visible in /proc/<pid>/cmdline to other uids).
+  local cfg="$WORK/.tg-curl.conf" text="${1//\"/\'}" chat="${TG_CHAT_ID//\"/}"
+  text="${text//$'\n'/ }"
+  (umask 077; printf 'url = "https://api.telegram.org/bot%s/sendMessage"\ndata-urlencode = "chat_id=%s"\ndata-urlencode = "text=%s"\n' \
+    "$TG_BOT_TOKEN" "$chat" "$text" > "$cfg") 2>/dev/null || return 0
+  curl -fsS -m 15 -K "$cfg" >/dev/null || true
+  rm -f "$cfg"
 }
 assets() {
   # NOT `gh release view --json assets`: that returns only the first 30 assets (one API page), so
@@ -81,25 +87,73 @@ sort_stamps() {
   # fixed-width (19 chars); rank by it first, then by the full stamp. New stamps are fixed-width.
   awk '{print substr($0,1,19), $0}' | sort -r | awk '{print $2}'
 }
-fingerprint() { $SUDO find "$STATE_DIR" -type f ! -name '.checkpoint.log' ! -name '.checkpoint-status.json' ! -name '.checkpoint-status.json.tmp' -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
+# Build a find(1) prune expression for STATE_EXCLUDES into the global FIND_PRUNE array, so the
+# fingerprint and the SQLite staging scan skip the same trees the tar excludes. Without pruning,
+# churn inside target//node_modules/ forced a full snapshot of an unchanged included tree every
+# autosave, and *.db files under excluded trees were staged despite the exclusion policy.
+FIND_PRUNE=()
+build_state_prune() {
+  FIND_PRUNE=()
+  local x first=1
+  for x in $STATE_EXCLUDES; do
+    [ "$first" = 1 ] || FIND_PRUNE+=( -o )
+    first=0
+    case "$x" in
+      */*) FIND_PRUNE+=( -path "$STATE_DIR/$x" -prune ) ;;
+      *)   FIND_PRUNE+=( -name "$x" -prune ) ;;
+    esac
+  done
+  [ "$first" = 1 ] || FIND_PRUNE=( '(' "${FIND_PRUNE[@]}" ')' )
+}
+fingerprint() {
+  build_state_prune
+  # Include dirs/symlinks + mode + link target (not just file size/mtime): a retargeted symlink
+  # or chmod-only change is a real change an autosave must capture. The checkpoint files are
+  # excluded by exact path (root of workspaces/) — -name would also skip same-named user files
+  # in subfolders.
+  if [ "${#FIND_PRUNE[@]}" -gt 0 ]; then
+    $SUDO find "$STATE_DIR" "${FIND_PRUNE[@]}" -o \( -type f -o -type l -o -type d \) \
+      ! -path "$STATE_DIR/workspaces/.checkpoint.log" ! -path "$STATE_DIR/workspaces/.checkpoint-status.json" ! -path "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" \
+      -printf '%Y\0%P\0%m\0%l\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1
+  else
+    $SUDO find "$STATE_DIR" \( -type f -o -type l -o -type d \) \
+      ! -path "$STATE_DIR/workspaces/.checkpoint.log" ! -path "$STATE_DIR/workspaces/.checkpoint-status.json" ! -path "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" \
+      -printf '%Y\0%P\0%m\0%l\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1
+  fi
+}
 
 # Manual-checkpoint reporting for the web UI (Settings -> Request checkpoint). Only active when
 # CHECKPOINT_LOG is set (hold loop sets it for .save-now requests, never for autosave/final), so
 # routine saves never touch these files. They live in the workspace root so files-server can serve
 # them at /files/api/checkpoint; fingerprint() and the tar excludes above keep them out of snapshots.
+# The checkpoint files live in the writable workspace bind mount: a container process could plant
+# a symlink there, and `tee`/`chown` as root would follow it to a host path. Remove a symlink or
+# non-regular file at the target path itself before writing (never through it); a plain rename()
+# over the destination (mv -f below) likewise replaces the link, not its target.
+ckpt_clear_link() {
+  local p="$1"
+  if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+    $SUDO rm -f "$p" 2>/dev/null || true
+  fi
+}
+ckpt_chown() {  # chown only a regular, non-symlink file
+  if [ -f "$1" ] && [ ! -L "$1" ]; then $SUDO chown 1000:1000 "$1" 2>/dev/null || true; fi
+}
 ckpt_log() {
   [ -n "${CHECKPOINT_LOG:-}" ] || return 0
   [ -d "$STATE_DIR/workspaces" ] || return 0
+  ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint.log"
   printf '[%s] %s\n' "$(date +%H:%M:%S)" "$1" | $SUDO tee -a "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
-  $SUDO chown 1000:1000 "$STATE_DIR/workspaces/.checkpoint.log" 2>/dev/null || true
+  ckpt_chown "$STATE_DIR/workspaces/.checkpoint.log"
 }
 ckpt_status() {
   [ -n "${CHECKPOINT_LOG:-}" ] || return 0
   [ -d "$STATE_DIR/workspaces" ] || return 0
   local msg=${2//\"/}
+  ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint-status.json.tmp"
   printf '{"state":"%s","msg":"%s","ts":%s}\n' "$1" "$msg" "$(date +%s)" | $SUDO tee "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" >/dev/null 2>&1 || return 0
   $SUDO mv -f "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
-  $SUDO chown 1000:1000 "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
+  ckpt_chown "$STATE_DIR/workspaces/.checkpoint-status.json"
 }
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
@@ -129,7 +183,7 @@ publish_live() {
 restore() {
   : "${STATE_PASSPHRASE:?}"; need zstd zstd
   $SUDO rm -f "$STATE_DIR.restored"; $SUDO mkdir -p "$STATE_DIR"
-  local stamps="" ts ok=0 names="" release_exists=0 listed=0 try err err_lc
+  local stamps="" ts ok=0 names="" release_exists="" listed=0 try err err_lc
   # Distinguish three cases that used to be conflated (and once bricked every later run):
   # (a) no release at all -> genuine first run, boot empty;
   # (b) release exists but cannot be listed after retries -> refuse empty boot (complete snapshots
@@ -142,6 +196,14 @@ restore() {
     case "$err_lc" in *not\ found*) release_exists=0; break;; esac
     sleep 2
   done
+  # Three-valued: "" = still unknown after retries (transient API failure). That must NOT be
+  # treated as "no release": booting empty would write .restored and let a later save overwrite
+  # the real snapshots. Refuse the boot instead; a rerun recovers once the API does.
+  if [ -z "$release_exists" ]; then
+    log "restore: could not determine whether the snapshot release exists after retries — refusing empty boot"
+    echo "::error title=Restore failed::could not confirm the terminal-state release exists; refusing empty boot (rerun once the API recovers)"
+    exit 1
+  fi
   if [ "$release_exists" = 1 ]; then
     for try in 1 2 3; do
       if names=$(assets); then listed=1; break; fi
@@ -186,17 +248,40 @@ import sqlite3, sys
 src = sqlite3.connect(sys.argv[1], timeout=20); dst = sqlite3.connect(sys.argv[2])
 src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
 PY
-  then $SUDO chown "$(id -u):$(id -g)" "$dst"; return 0; fi
+  then
+    $SUDO chown "$(id -u):$(id -g)" "$dst"
+    # The sudo Python may have created root-owned -wal/-shm sidecars next to the container-owned DB.
+    for e in -wal -shm; do [ -f "$src$e" ] && $SUDO chown 1000:1000 "$src$e" 2>/dev/null || true; done
+    return 0
+  fi
   log "sqlite backup of $src failed or timed out: falling back to raw copy"
   local e; $SUDO cp -a "$src" "$dst"
   for e in -wal -shm; do [ -f "$src$e" ] && $SUDO cp -a "$src$e" "$dst$e" || true; done
   $SUDO chown -R "$(id -u):$(id -g)" "$dst"* || true
+  # A raw sequential copy of db+wal+shm can be torn if a writer was active. Verify the staged copy
+  # before including it; a corrupt copy is worse than none (its sha256 would only prove fidelity).
+  if ! $SUDO timeout 30 python3 - "$dst" <<'PY'
+import sqlite3, sys
+try:
+    con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True, timeout=10)
+    row = con.execute("PRAGMA integrity_check").fetchone()
+    ok = bool(row) and str(row[0]).lower() == "ok"
+    con.close()
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)
+PY
+  then
+    log "WARNING: staged raw copy of $src failed integrity_check; excluding it from this snapshot"
+    $SUDO rm -f "$dst" "$dst-wal" "$dst-shm"
+  fi
 }
 
 _save_locked() (
   local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status pipeline_rc
   T0=$(date +%s); ts="$(date +%s%N)$(printf '%06d' "$BASHPID")"   # fixed-width stamp: ns + zero-padded PID, so lexicographic order == chronological order; no same-second collisions
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
+  OUT="$out"   # cleanup_save (trap) references $OUT from the moment the trap is set; export() below is too late for early failures
   fp=$(fingerprint)
   if [ -z "${FORCE_SAVE:-}" ] && [ -f "$WORK/last.fp" ] && [ "$fp" = "$(cat "$WORK/last.fp")" ]; then
     log "save check: no changes since the last snapshot — nothing to upload (OK)"
@@ -214,6 +299,8 @@ _save_locked() (
         [ -f "$worker" ] || continue
         pid=$(cat "$worker" 2>/dev/null || true)
         case "$pid" in ''|*[!0-9]*) continue;; esac
+        # Verify identity before signalling: a stale pidfile must never kill a reused pid.
+        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
         pkill -TERM -P "$pid" 2>/dev/null || true
         kill -TERM "$pid" 2>/dev/null || true
       done
@@ -225,6 +312,7 @@ _save_locked() (
         [ -f "$worker" ] || continue
         pid=$(cat "$worker" 2>/dev/null || true)
         case "$pid" in ''|*[!0-9]*) continue;; esac
+        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
         pkill -KILL -P "$pid" 2>/dev/null || true
         kill -KILL "$pid" 2>/dev/null || true
       done
@@ -232,6 +320,14 @@ _save_locked() (
     rm -rf "$snap" "$out"
   }
   trap cleanup_save EXIT                 # failed uploads must not fill the runner or outlive final
+  # Best-effort removal of this attempt's already-uploaded chunk assets when the snapshot will not
+  # be marked complete; otherwise orphans accumulate on the release across repeated failed saves.
+  cleanup_ts_assets() {
+    local a
+    for a in $(assets 2>/dev/null | grep "^state-$ts\." || true); do
+      timeout 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y >/dev/null 2>&1 || true
+    done
+  }
   avail=$(df --output=avail -k "$WORK" | tail -1 | tr -dc 0-9)
   if [ "$avail" -lt 3145728 ]; then
     log "SAVE FAILED: less than 3 GiB remains on the runner; refusing to create snapshot temporaries"
@@ -250,16 +346,29 @@ _save_locked() (
   # main tree excludes live databases without renaming backups or changing directory metadata.
   ckpt_status running "Staging databases"
   ckpt_log "Staging sqlite backups"
-  local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='.save-now' --exclude='.checkpoint.log' --exclude='.checkpoint-status.json' --exclude='.checkpoint-status.json.tmp')
+  # Checkpoint names are anchored to the workspaces root: unanchored --exclude='.checkpoint.log'
+  # would also drop a user's same-named file in any subfolder from every snapshot.
+  local ex=(--exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='./workspaces/.save-now' --exclude='./workspaces/.checkpoint.log' --exclude='./workspaces/.checkpoint-status.json' --exclude='./workspaces/.checkpoint-status.json.tmp')
   for x in $STATE_EXCLUDES; do ex+=(--exclude="$x"); done
+  build_state_prune
   while IFS= read -r -d '' db; do
     local rel="${db#"$STATE_DIR"/}"; mkdir -p "$snap/$(dirname "$rel")"
     sqlite_backup "$db" "$snap/$rel"
-  done < <($SUDO find "$STATE_DIR" -type f -name '*.db' -print0)
+  done < <(if [ "${#FIND_PRUNE[@]}" -gt 0 ]; then
+             $SUDO find "$STATE_DIR" "${FIND_PRUNE[@]}" -o -type f -name '*.db' -print0 2>/dev/null
+           else
+             $SUDO find "$STATE_DIR" -type f -name '*.db' -print0 2>/dev/null
+           fi)
 
-  timeout 60 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
-    timeout 60 gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
-      --notes "Auto-managed encrypted snapshots. Do not edit." --latest=false >/dev/null
+  # Create the release only if it is genuinely absent: a transient `view` failure followed by a
+  # failed `create` (already exists) must not abort the whole save.
+  if ! timeout 60 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+    if ! timeout 60 gh release create "$TAG" -R "$REPO" --title "terminal state (encrypted)" \
+         --notes "Auto-managed encrypted snapshots. Do not edit." --latest=false >/dev/null 2>&1; then
+      timeout 60 gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 \
+        || { log "SAVE FAILED: snapshot release neither visible nor creatable"; return 1; }
+    fi
+  fi
   : > "$out/state-$ts.done"; : > "$out/state-$ts.sizes"
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   split_filter="bash $(printf '%q' "$here/state-upload-chunk.sh")"
@@ -284,10 +393,13 @@ _save_locked() (
 
   # The filter returns after starting each upload. Wait for every worker, then reject the whole
   # snapshot if any failed. The .done manifest is published only after all chunks are confirmed.
-  local upload_wait=$(( UPLOAD_TIMEOUT + 30 ))
+  # Workers retry each chunk up to 3 attempts (state-upload-chunk.sh): the wait budget must
+  # cover all attempts, or a healthy retry gets killed ~30s in and the snapshot rejected.
+  local upload_wait=$(( 3 * UPLOAD_TIMEOUT + 60 ))
   while find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; do
     if [ "$upload_wait" -le 0 ]; then
-      log "save upload: workers exceeded ${UPLOAD_TIMEOUT}s; stopping the remaining uploads"
+      log "save upload: workers exceeded $((3 * UPLOAD_TIMEOUT + 60))s; stopping the remaining uploads"
+      cleanup_ts_assets
       return 1
     fi
     sleep 1
@@ -295,10 +407,12 @@ _save_locked() (
   done
   if [ "$pipeline_rc" -ne 0 ] || find "$OUT" -maxdepth 1 -name 'state-*.failed' -print -quit | grep -q .; then
     log "save upload: the stream or at least one chunk failed; the new snapshot will not be marked complete"
+    cleanup_ts_assets
     return 1
   fi
   ckpt_log "All chunks uploaded; publishing manifest"
-  timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done"
+  timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done" \
+    || { log "save upload: manifest publication failed"; cleanup_ts_assets; return 1; }
   ckpt_log "Manifest published; verifying release assets"
 
   # Verify every streamed chunk and the manifest, not only the files that remain locally.
@@ -306,7 +420,7 @@ _save_locked() (
   for want in "state-$ts.done" $(awk '{print $2}' "$out/state-$ts.done"); do
     echo "$have" | grep -qx "$want" || { log "save verify: asset $want is missing after upload"; missing=1; }
   done
-  [ "${missing:-0}" = 0 ] || return 1
+  if [ "${missing:-0}" != 0 ]; then cleanup_ts_assets; return 1; fi
   ckpt_log "Verified against release asset list"
   echo "$fp" > "$WORK/last.fp"     # only after a verified upload, so a failure is retried on the next autosave
 
@@ -342,14 +456,66 @@ terminate_group() {
     if [ "$waited" -ge 15 ]; then kill -KILL -- "-$pgid" 2>/dev/null || true; break; fi
     sleep 1; waited=$((waited + 1))
   done
+  # Verify the group is actually gone (uninterruptible processes can outlive KILL briefly).
+  waited=0
+  while kill -0 -- "-$pgid" 2>/dev/null && [ "$waited" -lt 5 ]; do sleep 1; waited=$((waited + 1)); done
+  if kill -0 -- "-$pgid" 2>/dev/null; then log "WARNING: process group $pgid is still alive after KILL"; fi
+}
+
+# Stop a supervised host service: TERM the supervisor recorded in the pidfile (its trap kills the
+# current child and stops the restart loop), then make sure no process matching the service
+# pattern survives (the child runs under sudo/setpriv, so also match its cmdline directly).
+stop_supervised() {
+  local pidfile="$1" pattern="$2" pid="" waited=0
+  [ -f "$pidfile" ] && pid=$(cat "$pidfile" 2>/dev/null || true)
+  case "$pid" in ''|*[!0-9]*) ;;
+    *) # Verify identity first: a stale pidfile must never signal a reused pid. The recorded
+       # pid is the supervisor (cmdline: bash .../supervise.sh <service...>) or the service itself.
+       if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE "$pattern|supervise[.]sh"; then kill -TERM "$pid" 2>/dev/null || true; fi;;
+  esac
+  pkill -TERM -f "$pattern" 2>/dev/null || true
+  while pgrep -f "$pattern" >/dev/null 2>&1 && [ "$waited" -lt 5 ]; do sleep 1; waited=$((waited + 1)); done
+  if pgrep -f "$pattern" >/dev/null 2>&1; then
+    pkill -KILL -f "$pattern" 2>/dev/null || true
+    sleep 1
+  fi
+}
+
+# Generic one-shot supervisor for simple host daemons (ttyd slots, nginx): runs the command,
+# restarts it 2s after any exit, and stops cleanly on TERM (the recorded pid is the supervisor).
+write_supervise_script() {
+  [ -f "$WORK/supervise.sh" ] && return 0
+  cat > "$WORK/supervise.sh" <<'EOS'
+#!/usr/bin/env bash
+child=""
+stop() { [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0; }
+trap stop TERM INT
+while :; do
+  "$@" &
+  child=$!
+  wait "$child" 2>/dev/null
+  sleep 2 &
+  wait $! 2>/dev/null
+done
+EOS
+  chmod +x "$WORK/supervise.sh"
+}
+start_supervised() {
+  local logf="$1" pidf="$2"; shift 2
+  write_supervise_script
+  nohup bash "$WORK/supervise.sh" "$@" >>"$logf" 2>&1 &
+  echo $! > "$pidf"
 }
 
 stop_process_groups() {
-  local pattern="$1" pid pgid groups="" alive=0 waited=0
+  local pattern="$1" pid pgid groups="" alive=0 waited=0 own_pgid
+  own_pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')
   for pid in $(pgrep -f "$pattern" || true); do
+    [ "$pid" = "$$" ] && continue
     pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
     case "$pgid" in ''|*[!0-9]*) continue;; esac
     [ "$pgid" -gt 1 ] || continue
+    [ "$pgid" = "$own_pgid" ] && continue   # never signal our own group (final must not kill itself)
     case " $groups " in *" $pgid "*) ;; *) groups="$groups $pgid";; esac
   done
   for pgid in $groups; do kill -TERM -- "-$pgid" 2>/dev/null || true; done
@@ -368,7 +534,15 @@ lock_acquire() {
   local lock="$WORK/state.lock.d" waited=0 owner
   while ! mkdir "$lock" 2>/dev/null; do
     owner=$(cat "$lock/pid" 2>/dev/null || true)
-    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$lock"; continue; fi   # stale
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$lock"; continue; fi   # stale: owner dead
+    if [ -z "$owner" ]; then
+      # Pid-less lock (killed between mkdir and the pid write): stale once it is a few seconds
+      # old, instead of wedging every later save for the whole run.
+      local mtime age
+      mtime=$(stat -c %Y "$lock" 2>/dev/null || echo 0)
+      age=$(( $(date +%s) - mtime ))
+      if [ "$age" -ge 5 ]; then rm -rf "$lock"; continue; fi
+    fi
     [ "$waited" -ge "${LOCK_WAIT:-90}" ] && return 1
     sleep 1; waited=$((waited + 1))
   done
@@ -413,8 +587,8 @@ save() {
 build_client() {
   local here d="$WORK/clientbuild"; here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   rm -rf "$d"; mkdir -p "$d"
-  ( cd "$d" && npm init -y >/dev/null && \
-    npm i --silent --no-audit --no-fund @xterm/xterm@6.0.0 @xterm/addon-fit@0.11.0 vazirmatn@33.0.3 )
+  ( cd "$d" && timeout 300 npm init -y >/dev/null && \
+    timeout 600 npm i --silent --no-audit --no-fund @xterm/xterm@6.0.0 @xterm/addon-fit@0.11.0 vazirmatn@33.0.3 )
   python3 "$here/build_client.py" "$d/node_modules" "$here/client.template.html" "$WORK/client.html"
 }
 
@@ -422,7 +596,7 @@ install_ttyd() {
   # Static binary on purpose: the Ubuntu `ttyd` package also installs+starts a systemd service
   # (read-only, no -W) that grabs port 7681 and swallows all keyboard input.
   if ! command -v ttyd >/dev/null; then
-    $SUDO curl -fsSL -o /usr/local/bin/ttyd https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 \
+    $SUDO curl -fsSL -m 300 -o /usr/local/bin/ttyd https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 \
       && $SUDO chmod +x /usr/local/bin/ttyd || { need ttyd ttyd; }
   fi
   $SUDO systemctl disable --now ttyd >/dev/null 2>&1 || true
@@ -467,7 +641,7 @@ boot() {
   docker exec -u root -e DEBIAN_FRONTEND=noninteractive $CNAME $sh '
     missing=""
     for b in tmux xclip xsel wl-copy; do command -v "$b" >/dev/null || missing=1; done
-    if [ -n "$missing" ]; then apt-get update -qq && apt-get install -y -qq tmux wl-clipboard xclip xsel; fi
+    if [ -n "$missing" ]; then timeout 600 apt-get update -qq && timeout 600 apt-get install -y -qq tmux wl-clipboard xclip xsel; fi
   '
   # opencode v2 ships on npm as `@opencode/cli`; the old `opencode-ai` package is the v1 line and
   # self-migrates to v2 on first run — installing the v2 package directly avoids that surprise.
@@ -491,8 +665,8 @@ boot() {
         echo "[terminal] $bin is at the wanted version ($have)"; return 0
       fi
       echo "[terminal] $bin: ${have:-not installed} -> $want"
-      if ! npm install -g --allow-scripts="$allow" "$pkg@$want" >/tmp/$bin-update.log 2>&1 \
-         && ! sudo env "PATH=$PATH" "HOME=$HOME" npm install -g --allow-scripts="$allow" "$pkg@$want" >>/tmp/$bin-update.log 2>&1; then
+      if ! timeout 900 npm install -g --allow-scripts="$allow" "$pkg@$want" >/tmp/$bin-update.log 2>&1 \
+         && ! sudo env "PATH=$PATH" "HOME=$HOME" timeout 900 npm install -g --allow-scripts="$allow" "$pkg@$want" >>/tmp/$bin-update.log 2>&1; then
         echo "[terminal] WARNING: $bin update failed"; tail -3 /tmp/$bin-update.log; return 0
       fi
       echo "[terminal] $bin version: $("$bin" --version 2>/dev/null | head -1 || echo missing)"
@@ -516,7 +690,7 @@ boot() {
     nohup bash -c "while :; do 9router --no-browser --skip-update --port 20128 >>/tmp/9router.log 2>&1; echo \"[terminal] 9router exited; restarting in 2s\" >>/tmp/9router.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
   '
   local router_up=0
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 90); do
     if docker exec -u $CUSER $CNAME curl -sS -m 2 -o /dev/null http://127.0.0.1:20128/ 2>/dev/null; then
       router_up=1; break
     fi
@@ -547,26 +721,34 @@ boot() {
     # first storage-backed request, so warm /v1/models (loopback, no key needed) and retry a few
     # times instead of giving up keyless on the first miss.
     local router_upstream_key="" router_db="" key_try
-    for key_try in 1 2 3 4 5; do
+    for key_try in $(seq 1 30); do
       docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:20128/v1/models 2>/dev/null || true
       router_db=""
       [ -f "$STATE_DIR/persist/9router/db/data.sqlite" ] && router_db="$STATE_DIR/persist/9router/db/data.sqlite"
       [ -n "$router_db" ] || router_db=$($SUDO find "$STATE_DIR/persist/9router/db" -maxdepth 1 -name 'data.sqlite' -print -quit 2>/dev/null || true)
-      [ -n "$router_db" ] || { sleep 1; continue; }
+      [ -n "$router_db" ] || { sleep 2; continue; }
       router_upstream_key=$($SUDO python3 "$here/router-upstream-key.py" \
-        "$router_db" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)
-      case "$router_upstream_key" in sk-????????????????????????????????) break;; *) router_upstream_key="";; esac
-      sleep 1
+        "$router_db" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null | tr -d '\r\n' | awk '{print $1}' || true)
+      # Accept any non-empty single-token key the helper returns (not just the exact sk-<32> shape
+      # of freshly generated keys; a pre-existing gateway-public row may use another format).
+      case "$router_upstream_key" in '') ;; *) [ "${#router_upstream_key}" -ge 8 ] && break; router_upstream_key="";; esac
+      sleep 2
     done
+    # The sudo helper may have created root-owned WAL sidecars next to the container-owned DB.
+    if [ -n "$router_db" ]; then
+      local key_e
+      for key_e in -wal -shm; do [ -f "$router_db$key_e" ] && $SUDO chown 1000:1000 "$router_db$key_e" 2>/dev/null || true; done
+    fi
     if [ -n "$router_upstream_key" ]; then log "9router gateway upstream key ready (dedicated gateway-public key)"
     else log "WARNING: dedicated 9router gateway key unavailable; gateway will present no upstream key"; fi
     # Supervised loop for the same reason as 9router above: the public /v1/ route must not stay
     # dead (Cloudflare 502) until the next runner if the gateway process ever exits mid-session.
-    docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN="$TTYD_PASS" \
-      -e ROUTER_UPSTREAM_KEY="$router_upstream_key" \
+    export ROUTER_TOKEN="$TTYD_PASS" ROUTER_UPSTREAM_KEY="$router_upstream_key"
+    docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN \
+      -e ROUTER_UPSTREAM_KEY \
       -e ROUTER_GATEWAY_PORT="$ROUTER_GATEWAY_PORT" -e ROUTER_UPSTREAM_PORT=20128 \
       "$CNAME" bash -lc 'while :; do node /tmp/router-gateway.js >>/tmp/router-gateway.log 2>&1; echo "[router-gateway] exited; restarting in 2s" >>/tmp/router-gateway.log; sleep 2; done'
-    unset router_upstream_key
+    unset router_upstream_key ROUTER_TOKEN ROUTER_UPSTREAM_KEY
     if [ -n "$router_gateway_ip" ]; then
       local router_try=0
       while [ "$router_try" -lt 15 ]; do
@@ -594,7 +776,8 @@ boot() {
   # username) or OpenCode's fixed `opencode` username before rewriting the upstream credential.
   opencode_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
   if [ -n "${TTYD_PASS:-}" ]; then
-    if ! docker exec -u "$CUSER" -e HOME="/home/$CUSER" -e OC_PASS="$TTYD_PASS" "$CNAME" bash -lc '
+    export OC_PASS="$TTYD_PASS"
+    if ! docker exec -u "$CUSER" -e HOME="/home/$CUSER" -e OC_PASS "$CNAME" bash -lc '
       set -e
       command -v opencode >/dev/null || exit 0
       : > /tmp/opencode-remote.log
@@ -609,6 +792,7 @@ boot() {
     '; then
       log "WARNING: OpenCode service configuration failed (see /tmp/opencode-remote.log inside the container)"
     fi
+    unset OC_PASS
   else
     # Without the page password, do not create the fixed-origin API route. Preserve the existing
     # separately password-protected OpenTunnel behaviour for users who only pair with a QR code.
@@ -636,8 +820,8 @@ boot() {
   docker exec -u $CUSER -e CV="${CLAUDE_CODE_VERSION:-latest}" -e XV="${CODEX_VERSION:-latest}" $CNAME $sh '
     install_cli() {
       bin=$1; pkg=$2; spec=$3; out=/tmp/$bin-install.log
-      if ! npm install -g --allow-scripts="$pkg" "$spec" >"$out" 2>&1; then
-        if ! sudo env "PATH=$PATH" npm install -g --allow-scripts="$pkg" "$spec" >>"$out" 2>&1; then
+      if ! timeout 900 npm install -g --allow-scripts="$pkg" "$spec" >"$out" 2>&1; then
+        if ! sudo env "PATH=$PATH" timeout 900 npm install -g --allow-scripts="$pkg" "$spec" >>"$out" 2>&1; then
           echo "[terminal] WARNING: $bin install failed"; tail -3 "$out"; return 0
         fi
       fi
@@ -654,11 +838,11 @@ boot() {
   docker exec -u $CUSER -e QV="${QODER_VERSION:-latest}" $CNAME $sh '
     out=/tmp/qoder-install.log; ok=0
     rm -f "$HOME/.qoder/entry/.rc-written-sentinel"
-    if curl -fsSL https://qoder.com/install -o /tmp/qoder-install.sh >"$out" 2>&1; then
+    if curl -fsSL -m 300 https://qoder.com/install -o /tmp/qoder-install.sh >"$out" 2>&1; then
       if [ "$QV" = latest ]; then
-        bash /tmp/qoder-install.sh >>"$out" 2>&1 && ok=1
+        timeout 900 bash /tmp/qoder-install.sh >>"$out" 2>&1 && ok=1
       else
-        bash /tmp/qoder-install.sh --version "$QV" >>"$out" 2>&1 && ok=1
+        timeout 900 bash /tmp/qoder-install.sh --version "$QV" >>"$out" 2>&1 && ok=1
       fi
     fi
     if [ "$ok" = 1 ]; then
@@ -671,14 +855,22 @@ boot() {
   [ -n "${GIT_NAME:-}" ]  && docker exec -u $CUSER $CNAME git config --global user.name  "$GIT_NAME"
   [ -n "${GIT_EMAIL:-}" ] && docker exec -u $CUSER $CNAME git config --global user.email "$GIT_EMAIL"
   if [ -n "${GIT_PAT:-}" ]; then
-    docker exec -u $CUSER -e P="$GIT_PAT" $CNAME bash -c \
+    export P="$GIT_PAT"
+    docker exec -u $CUSER -e P $CNAME bash -c \
       'umask 077; echo "https://x-access-token:$P@github.com" > /persist/.git-credentials; git config --global credential.helper "store --file /persist/.git-credentials"'
+    unset P
   fi
   if [ -n "${CLONE:-}" ] && [ -z "$($SUDO ls -A "$STATE_DIR/workspaces")" ]; then
-    docker exec -u $CUSER $CNAME bash -c "cd /workspaces && git clone https://github.com/${CLONE}.git"
+    # Validate owner/repo and pass it via the environment into a single-quoted container script:
+    # interpolating it into a double-quoted bash -c string allowed $(...) command injection.
+    if [[ "$CLONE" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+      docker exec -u $CUSER -e CLONE="$CLONE" $CNAME bash -c 'cd /workspaces && git clone "https://github.com/$CLONE.git"'
+    else
+      log "WARNING: ignoring malformed clone target (expected owner/repo)"
+    fi
   fi
   # user hook: put `npm i -g ...`, `pip install ...`, `sudo apt-get install ...` in /persist/bootstrap.sh
-  docker exec -u $CUSER $CNAME $sh '[ -f /persist/bootstrap.sh ] && bash /persist/bootstrap.sh || true'
+  docker exec -u $CUSER $CNAME $sh '[ -f /persist/bootstrap.sh ] && timeout 900 bash /persist/bootstrap.sh || true'
 
   # Recreate only the tmux sessions that existed in the restored snapshot. A slot whose live
   # foreground process was opencode reopens the SAME OpenCode session in the same cwd; only a
@@ -707,9 +899,25 @@ boot() {
     $SUDO cp "$here/files.html" /tmp/terminal-files/index.html
     $SUDO chmod -R a+rX /tmp/terminal-files
     # run as the container user (numeric, no passwd entry needed) so uploaded files stay writable in /workspaces
-    nohup $SUDO setpriv --reuid=1000 --regid=1000 --clear-groups "$node_bin" /tmp/terminal-files/server.js \
-      --root "$STATE_DIR/workspaces" --html /tmp/terminal-files/index.html --port "$FILES_PORT" \
-      >"$WORK/files.log" 2>&1 &
+    # Supervised: a one-shot launch would leave /files (and the Settings checkpoint UI) dead until
+    # the next runner if it ever exits mid-session. The pidfile holds the SUPERVISOR pid; TERM to
+    # it kills the current child and stops the loop (used by final() to quiesce writes during tar).
+    cat > "$WORK/files-supervise.sh" <<EOS
+#!/usr/bin/env bash
+child=""
+stop() { [ -n "\$child" ] && kill -TERM "\$child" 2>/dev/null; exit 0; }
+trap stop TERM INT
+while :; do
+  $SUDO setpriv --reuid=1000 --regid=1000 --clear-groups "$node_bin" /tmp/terminal-files/server.js \\
+    --root "$STATE_DIR/workspaces" --html /tmp/terminal-files/index.html --port "$FILES_PORT" >>"$WORK/files.log" 2>&1 &
+  child=\$!
+  wait "\$child" 2>/dev/null
+  sleep 2 &
+  wait \$! 2>/dev/null
+done
+EOS
+    chmod +x "$WORK/files-supervise.sh"
+    nohup bash "$WORK/files-supervise.sh" >/dev/null 2>&1 &
     echo $! >"$WORK/files.pid"
     local files_try=0
     while [ "$files_try" -lt 10 ]; do
@@ -742,9 +950,11 @@ boot() {
       docker exec -u root "$CNAME" chmod 644 /tmp/terminal-local-agent.js >/dev/null 2>&1 || true
       local agent_exclude="$LOCAL_AGENT_PORT" slot
       for slot in $(seq 1 "$TERM_SLOTS"); do agent_exclude="$agent_exclude,$((TTYD_SLOT_BASE + slot - 1))"; done
-      docker exec -d -u "$CUSER" -e LOCAL_AGENT_TOKEN="$agent_token" -e LOCAL_AGENT_PORT="$LOCAL_AGENT_PORT" \
+      export LOCAL_AGENT_TOKEN="$agent_token"
+      docker exec -d -u "$CUSER" -e LOCAL_AGENT_TOKEN -e LOCAL_AGENT_PORT="$LOCAL_AGENT_PORT" \
         -e LOCAL_AGENT_EXCLUDE_PORTS="$agent_exclude" \
-        "$CNAME" bash -lc 'exec node /tmp/terminal-local-agent.js' >/dev/null 2>&1 || true
+        "$CNAME" bash -lc 'while :; do node /tmp/terminal-local-agent.js; echo "[local-agent] exited; restarting in 2s" >&2; sleep 2; done' >/dev/null 2>&1 || true
+      unset LOCAL_AGENT_TOKEN
       local agent_try=0
       while [ "$agent_try" -lt 15 ]; do
         if timeout 1 bash -c "echo > /dev/tcp/$agent_ip/$LOCAL_AGENT_PORT" 2>/dev/null; then
@@ -757,11 +967,24 @@ boot() {
       log "WARNING: local browser agent did not start (browser will report it as unavailable)"
     fi
 
-    nohup $SUDO setpriv --reuid=1000 --regid=1000 --clear-groups "$node_bin" /tmp/terminal-browser/server.js \
-      --port "$BROWSER_PORT" --html /tmp/terminal-browser/browser.html \
-      --runtime /tmp/terminal-browser/runtime.js --agent-host "${agent_ip:-127.0.0.1}" \
-      --agent-port "$LOCAL_AGENT_PORT" --token-file /tmp/terminal-browser/agent.token \
-      >"$WORK/browser.log" 2>&1 &
+    cat > "$WORK/browser-supervise.sh" <<EOS
+#!/usr/bin/env bash
+child=""
+stop() { [ -n "\$child" ] && kill -TERM "\$child" 2>/dev/null; exit 0; }
+trap stop TERM INT
+while :; do
+  $SUDO setpriv --reuid=1000 --regid=1000 --clear-groups "$node_bin" /tmp/terminal-browser/server.js \\
+    --port "$BROWSER_PORT" --html /tmp/terminal-browser/browser.html \\
+    --runtime /tmp/terminal-browser/runtime.js --agent-host "${agent_ip:-127.0.0.1}" \\
+    --agent-port "$LOCAL_AGENT_PORT" --token-file /tmp/terminal-browser/agent.token >>"$WORK/browser.log" 2>&1 &
+  child=\$!
+  wait "\$child" 2>/dev/null
+  sleep 2 &
+  wait \$! 2>/dev/null
+done
+EOS
+    chmod +x "$WORK/browser-supervise.sh"
+    nohup bash "$WORK/browser-supervise.sh" >/dev/null 2>&1 &
     echo $! >"$WORK/browser.pid"
     local browser_try=0
     while [ "$browser_try" -lt 10 ]; do
@@ -819,10 +1042,10 @@ boot() {
   local i port
   for i in $(seq 1 "$TERM_SLOTS"); do
     port=$((TTYD_SLOT_BASE + i - 1))
-    nohup ttyd -W -i lo -p "$port" "${auth[@]}" \
+    start_supervised "$WORK/ttyd-$i.log" "$WORK/ttyd-$i.pid" \
+      ttyd -W -i lo -p "$port" "${auth[@]}" \
       docker exec -it -u $CUSER -w /workspaces -e HOME="/home/$CUSER" -e TERM=xterm-256color \
-      $CNAME bash /tmp/terminal-tmux.sh attach "$i" \
-      >"$WORK/ttyd-$i.log" 2>&1 &
+      $CNAME bash /tmp/terminal-tmux.sh attach "$i"
   done
 
   # nginx serves the app itself and routes /tN/token + /tN/ws to slot N. When a password is set it
@@ -834,6 +1057,7 @@ boot() {
   local auth_srv="" ws_auth=""
   if [ -n "${TTYD_PASS:-}" ]; then
     printf '%s:%s\n' "${TTYD_USER:-dev}" "$(printf %s "$TTYD_PASS" | openssl passwd -apr1 -stdin)" > "$WORK/htpasswd"
+    chmod 600 "$WORK/htpasswd"
     local cred_b64; cred_b64=$(printf %s "$cred" | base64 -w0)
     auth_srv=$(printf '    auth_basic "terminal";\n    auth_basic_user_file %s;\n' "$WORK/htpasswd")
     ws_auth=$(printf '      proxy_set_header Authorization "Basic %s";\n' "$cred_b64")
@@ -949,6 +1173,10 @@ NGX
       proxy_read_timeout 86400s;
       proxy_send_timeout 86400s;
 NGX
+  # Fail closed without a password (like desktop below): the fixed hostname is guessable, and
+  # /browser/api/session would otherwise hand a proxy session to anyone who resolves it. The
+  # catch-all browser fallback also needs that session, so blocking /browser/ blocks it too.
+  if [ -n "${TTYD_PASS:-}" ]; then
   cat > "$WORK/nginx-browser.conf" <<NGX
     location = /browser { return 301 /browser/; }
     location /browser/ {
@@ -963,8 +1191,32 @@ NGX
       include $WORK/nginx-browser-common.conf;
     }
 NGX
+  else
+    cat > "$WORK/nginx-browser.conf" <<'NGX'
+    location = /browser { default_type text/plain; return 503 "Browser is disabled without a terminal password\n"; }
+    location /browser/ { default_type text/plain; return 503 "Browser is disabled without a terminal password\n"; }
+    location /browser/p/ { default_type text/plain; return 503 "Browser is disabled without a terminal password\n"; }
+    location /browser/s/ { default_type text/plain; return 503 "Browser is disabled without a terminal password\n"; }
+NGX
+  fi
   # desktop.sh wrote nginx-desktop.conf. /desktop/connect keeps the existing Basic auth and
   # issues a fragment token; the token, rather than Basic auth on WebSocket upgrades, secures Selkies.
+
+  # /files/ fail-closed without a password (same reasoning as /browser/ above): files-server has
+  # no auth of its own and relies entirely on nginx Basic auth.
+  local files_route
+  if [ -n "${TTYD_PASS:-}" ]; then
+    files_route='      proxy_pass http://127.0.0.1:'"$FILES_PORT"';
+      proxy_http_version 1.1;
+      proxy_set_header Host $http_host;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_request_buffering off;
+      client_max_body_size 0;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;'
+  else
+    files_route='      default_type text/plain; return 503 "File explorer is disabled without a terminal password\n";'
+  fi
 
   if [ "$client_ok" = 1 ]; then
     # deadline = the job clock + safe session margin; the client freezes there and looks for
@@ -1046,14 +1298,7 @@ $auth_srv
     }
     location = /files { return 301 /files/; }
     location /files/ {
-      proxy_pass http://127.0.0.1:$FILES_PORT;
-      proxy_http_version 1.1;
-      proxy_set_header Host \$http_host;
-      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-      proxy_request_buffering off;
-      client_max_body_size 0;
-      proxy_read_timeout 300s;
-      proxy_send_timeout 300s;
+$files_route
     }
     include $WORK/nginx-slots.conf;
     include $WORK/nginx-opencode.conf;
@@ -1098,14 +1343,7 @@ $auth_srv
     }
     location = /files { return 301 /files/; }
     location /files/ {
-      proxy_pass http://127.0.0.1:$FILES_PORT;
-      proxy_http_version 1.1;
-      proxy_set_header Host \$http_host;
-      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-      proxy_request_buffering off;
-      client_max_body_size 0;
-      proxy_read_timeout 300s;
-      proxy_send_timeout 300s;
+$files_route
     }
     include $WORK/nginx-opencode.conf;
     include $WORK/nginx-router.conf;
@@ -1130,7 +1368,10 @@ $ws_auth
 }
 NGX
   fi
-  nohup "$NGINX_BIN" -c "$WORK/nginx.conf" >"$WORK/nginx.log" 2>&1 &
+  # Several generated configs embed base64 credentials (Authorization headers / ws_auth): restrict
+  # them (and the auth files) to the owner — nginx runs as this same user, so access is preserved.
+  chmod 600 "$WORK"/nginx*.conf 2>/dev/null || true
+  start_supervised "$WORK/nginx.log" "$WORK/nginx-sup.pid" "$NGINX_BIN" -c "$WORK/nginx.conf"
 
   local code=000 page=000 slots_ok=0 hc app_ok=0 up=0
   for _ in $(seq 20); do
@@ -1181,9 +1422,15 @@ NGX
     else log "WARNING: 9router endpoint returned HTTP $router_proxy_code through nginx"; fi
   fi
   # tunnel
+  local cf_ok=1
   if ! command -v cloudflared >/dev/null; then
-    curl -fsSL --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-    $SUDO dpkg -i "$WORK/cf.deb" >/dev/null
+    if ! { curl -fsSL -m 600 --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+           && $SUDO dpkg -i "$WORK/cf.deb" >/dev/null; }; then
+      # Degrade, don't abort boot: terminal/files/browser are healthy without a public tunnel.
+      cf_ok=0
+      log "ERROR: cloudflared install failed; continuing without a public tunnel URL this run"
+      named_token=""
+    fi
   fi
   local url="" up=0 attempt quick_url="" qurl=""
   rm -f "$WORK/quick-url"
@@ -1222,7 +1469,7 @@ NGX
   # and an EXTRA temporary address alongside the fixed domain when that one is already connected.
   # The API host api.trycloudflare.com also shows up in the log on errors, so it must never be
   # mistaken for the tunnel URL.
-  if [ "$up" != 1 ] || [ -n "$named_token" ]; then
+  if [ "$cf_ok" = 1 ] && { [ "$up" != 1 ] || [ -n "$named_token" ]; }; then
     local quick_log="$WORK/cf.log" quick_tries=3
     if [ "$up" = 1 ]; then quick_log="$WORK/cf-quick.log"; quick_tries=1; fi
     for attempt in $(seq 1 "$quick_tries"); do
@@ -1285,9 +1532,9 @@ NGX
     local tgbin="$STATE_DIR/bin/terminal-tg-bot" tgver="v0.1.0" expected actual
     if [ ! -x "$tgbin" ]; then
       $SUDO mkdir -p "$STATE_DIR/bin"
-      if curl -fsSL --retry 3 -o "$WORK/terminal-tg-bot" \
+      if curl -fsSL -m 300 --retry 3 -o "$WORK/terminal-tg-bot" \
            "https://github.com/Mimoli001/terminal-tg-bot/releases/download/$tgver/terminal-tg-bot-linux-x86_64" \
-         && expected=$(curl -fsSL "https://github.com/Mimoli001/terminal-tg-bot/releases/download/$tgver/terminal-tg-bot-linux-x86_64.sha256" | awk '{print $1}') \
+         && expected=$(curl -fsSL -m 60 "https://github.com/Mimoli001/terminal-tg-bot/releases/download/$tgver/terminal-tg-bot-linux-x86_64.sha256" | awk '{print $1}') \
          && actual=$(sha256sum "$WORK/terminal-tg-bot" | awk '{print $1}') \
          && [ "$expected" = "$actual" ]; then
         $SUDO install -m 0755 "$WORK/terminal-tg-bot" "$tgbin"
@@ -1296,7 +1543,14 @@ NGX
       fi
     fi
     if [ -x "$tgbin" ]; then
-      STATE_DIR="$STATE_DIR" nohup "$tgbin" >"$WORK/tg-bot.log" 2>&1 &
+      # Whitelisted environment only: the external bot binary must not inherit every job secret
+      # (STATE_PASSPHRASE, CF tokens, ...) just because it shares the step environment.
+      nohup env -i PATH="$PATH" HOME="$HOME" LANG="${LANG:-C.UTF-8}" \
+        STATE_DIR="$STATE_DIR" WORK="$WORK" RUNNER_TEMP="${RUNNER_TEMP:-}" \
+        TG_BOT_TOKEN="${TG_BOT_TOKEN:-}" TG_CHAT_ID="${TG_CHAT_ID:-}" TG_ADMIN_ID="${TG_ADMIN_ID:-}" \
+        GH_TOKEN="${GH_TOKEN:-}" GITHUB_TOKEN="${GITHUB_TOKEN:-}" GITHUB_REPOSITORY="$REPO" \
+        "$tgbin" >"$WORK/tg-bot.log" 2>&1 &
+      echo $! > "$WORK/tg-bot.pid"
       log "Telegram bot started for admin $TG_ADMIN_ID (see $WORK/tg-bot.log)"
     fi
   fi
@@ -1316,7 +1570,7 @@ snapshot_sessions() {
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   if ! timeout 15 docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null 2>&1 \
       || ! timeout 10 docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh >/dev/null 2>&1 \
-      || ! timeout $((20 + 6 * TERM_SLOTS)) docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
+      || ! timeout $((30 + 12 * TERM_SLOTS)) docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
         bash /tmp/terminal-tmux.sh snapshot "$TERM_SLOTS"; then
     log "WARNING: could not capture terminal session state; saving the remaining files anyway"
   fi
@@ -1330,13 +1584,22 @@ final() {   # usage: final [fromhold]
   # worker has stopped, so no marker or uploader can race the new final save.
   rm -rf "$WORK"/out.* "$WORK"/snap.*
   log "final: capturing terminal cwd/app state, stopping container, then saving the final snapshot"
+  # Quiesce the host files-server before the tar: it accepts writes for the whole save, and a
+  # write landing after tar passed its path would return HTTP 200 yet be missing from the snapshot
+  # (the dev container — OpenCode/9router DBs — is stopped below for the same reason).
+  stop_supervised "$WORK/files.pid" 'terminal-files/server.js'
+  # Stop the Telegram bot too: its /save command must not start a concurrent save (below).
+  stop_supervised "$WORK/tg-bot.pid" 'terminal-tg-bot'
   snapshot_sessions
   # Stop the desktop and remove its host firewall rules before the state archive is written.
   bash "$(dirname "${BASH_SOURCE[0]}")/desktop.sh" stop >/dev/null 2>&1 || true
   timeout 30 docker stop -t 15 $CNAME >/dev/null 2>&1 || docker kill $CNAME >/dev/null 2>&1 || true
   # Bound the save itself (in a child process group) so no single wedged step can eat the whole
   # step timeout and lose the final snapshot without a clean failure.
-  if LOCK_WAIT=20 SAVE_ANYWAY=1 FORCE_SAVE=1 timeout "${SAVE_TIMEOUT:-600}" bash "$0" save; then
+  # No SAVE_ANYWAY here: proceeding while another save holds the lock lets two retention passes
+  # delete each other's snapshots. Wait generously for the other save (dead owners are reaped by
+  # lock_acquire); -k escalates a wedged save to KILL so the step fails cleanly instead of hanging.
+  if LOCK_WAIT=240 FORCE_SAVE=1 timeout -k 30s "${SAVE_TIMEOUT:-840}" bash "$0" save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
     echo "::notice title=State saved::Final snapshot uploaded successfully — the next run will continue from it."
     { echo "### State saved successfully"; echo "Final snapshot uploaded and verified; the next run restores from it. No action needed."; } \
@@ -1348,7 +1611,7 @@ final() {   # usage: final [fromhold]
 }
 
 hold() {
-  local deadline=$(( ${JOB_START:?} + SESSION_SECONDS )) last spid="" stop=0
+  local deadline=$(( ${JOB_START:?} + SESSION_SECONDS )) last spid="" stop=0 save_now_warned=0
   last=$(date +%s)
   # Cancel => SIGINT/SIGTERM straight to this process (the workflow uses `exec`): leave quickly,
   # the always() "final" step does the save.
@@ -1358,11 +1621,23 @@ hold() {
     sleep 5 & wait $! || true
     [ "$stop" = 0 ] || break
     local want=0 manual=0
-    if [ -e "$STATE_DIR/workspaces/.save-now" ]; then
+    if [ -L "$STATE_DIR/workspaces/.save-now" ] || { [ -e "$STATE_DIR/workspaces/.save-now" ] && [ ! -d "$STATE_DIR/workspaces/.save-now" ]; }; then
       $SUDO rm -f "$STATE_DIR/workspaces/.save-now"; want=1; manual=1   # touch /workspaces/.save-now, or Settings -> Request checkpoint
+      ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint.log"
       printf '' | $SUDO tee "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
       ( CHECKPOINT_LOG=1; ckpt_status queued "Checkpoint queued"; ckpt_log "Checkpoint queued" )
-    elif [ $(( $(date +%s) - last )) -ge "$SAVE_EVERY" ]; then want=1; fi
+    elif [ -d "$STATE_DIR/workspaces/.save-now" ]; then
+      # A directory named .save-now (e.g. created in the Files UI) must never kill hold via rm -f
+      # under set -e. Try to remove it if empty; otherwise warn once and skip it this run.
+      $SUDO rmdir "$STATE_DIR/workspaces/.save-now" 2>/dev/null || true
+      if [ -d "$STATE_DIR/workspaces/.save-now" ] && [ "$save_now_warned" = 0 ]; then
+        save_now_warned=1
+        log "WARNING: .save-now is a non-empty directory; manual checkpoints are disabled until it is removed"
+      fi
+    fi
+    # Periodic autosave is evaluated independently: a stuck .save-now directory above must not
+    # starve it (it previously short-circuited the elif chain for the whole session).
+    if [ "$want" = 0 ] && [ $(( $(date +%s) - last )) -ge "$SAVE_EVERY" ]; then want=1; fi
     if [ "$want" = 1 ]; then
       # Manual requests always force a fresh snapshot and stream stage logs to the UI; routine
       # autosaves keep the fingerprint-skip behaviour and stay silent in the UI.

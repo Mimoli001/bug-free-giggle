@@ -22,8 +22,13 @@ while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "
     [ -e "$active_file" ] || continue
     wpid=$(cat "${active_file%.active}.worker" 2>/dev/null || true)
     case "$wpid" in
-      ''|*[!0-9]*) rm -f "$active_file" ;;
-      *) kill -0 "$wpid" 2>/dev/null || rm -f "$active_file" ;;
+      ''|*[!0-9]*)
+        # An empty/unreadable pid is only stale once the marker has had time to be (re)written;
+        # deleting a just-started worker's marker would break the pool bound.
+        mtime=$(stat -c %Y "$active_file" 2>/dev/null || echo 0)
+        if [ $(( $(date +%s) - mtime )) -ge 5 ]; then rm -f "$active_file" "${active_file%.active}.worker"; fi
+        ;;
+      *) kill -0 "$wpid" 2>/dev/null || rm -f "$active_file" "${active_file%.active}.worker" ;;
     esac
   done
   sleep 0.2
@@ -31,13 +36,11 @@ while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "
 done
 
 cat > "$FILE"
-: > "$OUT/$FILE.active"
 sha256sum "$FILE" >> "$OUT/state-$TS.done"
 bytes=$(stat -c %s "$FILE")
 printf '%s\n' "$bytes" >> "$OUT/state-$TS.sizes"
 
 (
-  printf '%s\n' "$BASHPID" > "$OUT/$FILE.worker"
   # A failure is recorded for _save_locked and never removes another worker's files. The chunk and
   # active marker are removed on success, HTTP error, timeout, or termination.
   finish() {
@@ -48,5 +51,21 @@ printf '%s\n' "$bytes" >> "$OUT/state-$TS.sizes"
     exit "$rc"
   }
   trap finish EXIT
-  timeout --foreground "$UPLOAD_TIMEOUT" gh release upload "$TAG" -R "$REPO" --clobber "$FILE"
+  # Retry transient upload failures (same --clobber target is idempotent) before giving up the
+  # whole snapshot on a single reset/timeout.
+  attempt=1
+  while :; do
+    if timeout --foreground "$UPLOAD_TIMEOUT" gh release upload "$TAG" -R "$REPO" --clobber "$FILE"; then
+      exit 0
+    fi
+    rc=$?
+    [ "$attempt" -ge 3 ] && exit "$rc"
+    attempt=$((attempt + 1))
+    sleep 2
+  done
 ) &
+# Publish the worker pid (atomically) and only then the .active marker, so the reaper in a
+# concurrent helper invocation can never see a live worker with a missing/empty pid file.
+printf '%s\n' "$!" > "$OUT/$FILE.worker.tmp.$$"
+mv -f "$OUT/$FILE.worker.tmp.$$" "$OUT/$FILE.worker"
+: > "$OUT/$FILE.active"

@@ -340,6 +340,8 @@ const state = {
   navStartedAt: 0,
   sessionPromise: null,
   sessionReady: false,
+  ports401Retries: 0,
+  lastSyncUrl: '',
   openRequest: 0,
 };
 
@@ -421,7 +423,8 @@ function persistLast(canonical) {
 }
 
 function applyAddress(value, opts = {}) {
-  if (state.sessionReady) return applyAddressNow(value, opts);
+  // Always re-validate the session (cheap, and only deduped while in flight): a latched
+  // sessionReady from hours ago must not send the iframe to a 401 after cookie/server rotation.
   const request = ++state.openRequest;
   ensureSession().then(ok => {
     if (ok) state.sessionReady = true;
@@ -519,8 +522,13 @@ function syncFromFrame() {
   // Never clobber an address the user is currently typing in.
   if (document.activeElement !== addr && addr.value !== canonical) addr.value = canonical;
   if (document.activeElement !== startAddr && startAddr.value !== canonical) startAddr.value = canonical;
-  setScheme(info.scheme);
   const full = info.scheme + '://' + canonical;
+  // Adopt the frame's scheme only when the frame URL actually changed: the 700ms sync must not
+  // clobber a scheme the user just toggled while typing the next address.
+  if (state.lastSyncUrl !== full) {
+    state.lastSyncUrl = full;
+    setScheme(info.scheme);
+  }
   $('#frameUrl').textContent = full;
   $('#footTarget').textContent = full;
   state.lastAddr = canonical;
@@ -629,7 +637,7 @@ function onFrameLoad() {
         // Apply only if the user is still on the exact navigation that produced the error,
         // and do not latch failures forever: a later retry may succeed.
         if (!state.active || !latest || latest.port !== info.port || latest.scheme !== 'http' || latest.path !== infoPath) {
-          if (!ok) state.checkedTls.delete(info.port);
+          state.checkedTls.delete(info.port); // stale probe: never latch, whatever it answered
           return;
         }
         if (!ok) {
@@ -660,14 +668,17 @@ async function checkTls(port) {
 }
 
 function ensureSession() {
+  // Dedupe only the IN-FLIGHT fetch: after it settles, always re-fetch on the next navigation so
+  // an expired (12h) or server-rotated session is renewed instead of latching a stale success.
   if (state.sessionPromise) return state.sessionPromise;
   state.sessionPromise = fetch('/browser/api/session', { credentials: 'same-origin', cache: 'no-store' })
     .then(r => {
       const ok = !!r.ok;
-      if (!ok) state.sessionPromise = null; // allow retry on the next navigation
+      state.sessionPromise = null;
+      state.sessionReady = ok;
       return ok;
     })
-    .catch(() => { state.sessionPromise = null; return false; });
+    .catch(() => { state.sessionPromise = null; state.sessionReady = false; return false; });
   return state.sessionPromise;
 }
 
@@ -689,6 +700,14 @@ async function loadPorts() {
     ]);
     const health = await healthRes.json().catch(() => ({}));
     const data = await portsRes.json().catch(() => ({}));
+    if (portsRes.status === 401 && (state.ports401Retries || 0) < 2) {
+      // Session expired/rotated: renew and retry instead of reporting "agent stopped".
+      state.ports401Retries = (state.ports401Retries || 0) + 1;
+      state.sessionReady = false;
+      const ok = await ensureSession();
+      if (ok) { state.portsLoading = false; return loadPorts(); } // clear the guard or the retry no-ops
+    }
+    state.ports401Retries = 0;
     if (!portsRes.ok) throw new Error(data.detail || data.error || 'agent unavailable');
     const ports = Array.isArray(data.ports) ? data.ports : [];
     portsBox.textContent = '';

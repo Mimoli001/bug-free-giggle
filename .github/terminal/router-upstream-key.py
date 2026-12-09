@@ -50,7 +50,7 @@ def main() -> int:
         con.execute("BEGIN IMMEDIATE")
         try:
             row = con.execute(
-                "select key from apiKeys where name=? and isActive=1 order by createdAt limit 1",
+                "select key from apiKeys where name=? and isActive=1 and key<>'' order by createdAt limit 1",
                 (KEY_NAME,),
             ).fetchone()
             if row and row[0]:

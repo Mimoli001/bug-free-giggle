@@ -127,16 +127,25 @@ const CKPT_LOG = path.join(ROOT, '.checkpoint.log');
 // these fixed paths must never become a confinement bypass if something plants a link there,
 // and a huge log must not be slurped whole just to show its tail.
 async function ckptReadTail(file, maxBytes) {
-  let st;
-  try { st = await fsp.lstat(file); } catch { return null; }
-  if (!st.isFile() || st.isSymbolicLink()) return null;
-  const fh = await fsp.open(file, 'r');
+  // O_NOFOLLOW + fstat on the opened handle: a symlink swapped in after any path check is refused
+  // by the open itself, and the size/regular-file checks describe the file actually read.
+  let fh;
+  try { fh = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
+  catch { return null; }
   try {
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
     const start = Math.max(0, st.size - maxBytes);
     const buf = Buffer.alloc(st.size - start);
-    await fh.read(buf, 0, buf.length, start);
-    return buf.toString('utf8');
-  } finally { await fh.close().catch(() => {}); }
+    let off = 0;
+    while (off < buf.length) {
+      const { bytesRead } = await fh.read(buf, off, buf.length - off, start + off);
+      if (!bytesRead) break; // truncated concurrently: serve only the bytes actually read
+      off += bytesRead;
+    }
+    return buf.subarray(0, off).toString('utf8');
+  } catch { return null; }
+  finally { await fh.close().catch(() => {}); }
 }
 
 async function checkpointStatus() {
@@ -155,11 +164,12 @@ async function checkpointStatus() {
 }
 
 async function requestCheckpoint() {
-  // Replace a planted symlink at the trigger path instead of writing through it.
-  try {
-    const lst = await fsp.lstat(CKPT_TRIGGER);
-    if (lst.isSymbolicLink()) await fsp.unlink(CKPT_TRIGGER);
-  } catch {}
+  // Replace a planted symlink/non-regular file at the trigger path instead of writing through
+  // (or blocking on) it; a directory there is a clean 409, not an EISDIR 500.
+  let lst = null;
+  try { lst = await fsp.lstat(CKPT_TRIGGER); } catch {}
+  if (lst && lst.isDirectory()) throw httpErr(409, '.save-now is a directory; remove it before requesting a checkpoint');
+  if (lst && !lst.isFile()) await fsp.unlink(CKPT_TRIGGER);
   await fsp.writeFile(CKPT_TRIGGER, '', 'utf8');
   return checkpointStatus();
 }
@@ -273,91 +283,198 @@ const MAX_LIST_SCAN = 30000;
 async function dirSize(rootAbs, budget) {
   let total = 0;
   let incomplete = false;
+  const seenFiles = new Set();  // dev:ino of counted files (hardlinks counted once)
+  const seenDirs = new Set();   // dev:ino of entered dirs (symlink cycles cannot loop)
   const stack = [rootAbs];
+  try { const rs = await fsp.stat(rootAbs); seenDirs.add(rs.dev + ':' + rs.ino); } catch {}
   while (stack.length && !incomplete) {
     const dir = stack.pop();
-    let dirents;
-    try { dirents = await fsp.readdir(dir, { withFileTypes: true }); }
+    let dh;
+    try { dh = await fsp.opendir(dir); }
     catch { incomplete = true; break; }
-    for (const d of dirents) {
-      if (--budget.remaining < 0) { incomplete = true; break; }
-      const full = path.join(dir, d.name);
-      if (d.isDirectory()) {
-        stack.push(full);
-      } else if (d.isFile()) {
-        try { total += (await fsp.lstat(full)).size; }
-        catch { incomplete = true; break; }
-      } else if (!d.isSymbolicLink()) {
-        // Unknown Dirent type (some filesystems): classify via lstat, still never following links.
-        try {
-          const ls = await fsp.lstat(full);
-          if (ls.isDirectory()) stack.push(full);
-          else if (ls.isFile()) total += ls.size;
-        } catch { incomplete = true; break; }
+    try {
+      // opendir streams entries one at a time: the shared budget is checked per entry and a huge
+      // single directory is never fully materialised just to discover it is over budget.
+      for await (const d of dh) {
+        if (--budget.remaining < 0) { incomplete = true; break; }
+        const full = path.join(dir, d.name);
+        if (d.isDirectory()) {
+          stack.push(full);
+        } else if (d.isFile()) {
+          try {
+            const ls = await fsp.lstat(full);
+            const k = ls.dev + ':' + ls.ino;
+            if (!seenFiles.has(k)) { seenFiles.add(k); total += ls.size; }
+          } catch { incomplete = true; break; }
+        } else if (d.isSymbolicLink()) {
+          // Resolve only internal links (deduped by inode); external links contribute 0 rather
+          // than leaking outside sizes, and dangling links contribute 0.
+          try {
+            const target = await fsp.realpath(full);
+            if (isInside(target)) {
+              const tst = await fsp.stat(target);
+              const k = tst.dev + ':' + tst.ino;
+              if (tst.isDirectory()) {
+                if (!seenDirs.has(k)) { seenDirs.add(k); stack.push(target); }
+              } else if (tst.isFile() && !seenFiles.has(k)) {
+                seenFiles.add(k); total += tst.size;
+              }
+            }
+          } catch { /* dangling/unreadable link: contributes nothing */ }
+        } else {
+          // Unknown Dirent type (some filesystems): classify via lstat, still not following links.
+          try {
+            const ls = await fsp.lstat(full);
+            if (ls.isDirectory()) stack.push(full);
+            else if (ls.isFile()) {
+              const k = ls.dev + ':' + ls.ino;
+              if (!seenFiles.has(k)) { seenFiles.add(k); total += ls.size; }
+            }
+          } catch { incomplete = true; break; }
+        }
       }
-      // Symlinks inside the tree are not followed: following them could escape ROOT or cycle.
-    }
+    } catch { incomplete = true; }
+    finally { await dh.close().catch(() => {}); }
   }
   return incomplete ? null : total;
 }
+
+const MAX_LIST_ENTRIES = 10000;  // top-level cap: a flat 200k-entry folder must not materialise unbounded dirents/DOM
+const LIST_BATCH = 128;          // concurrent entry resolutions per batch (not one Promise.all over everything)
 
 async function listDir(rel) {
   const { real, rel: clean } = await safePath(rel, { follow: true });
   const st = await fsp.stat(real);
   if (!st.isDirectory()) throw httpErr(400, 'not a directory');
-  const dirents = await fsp.readdir(real, { withFileTypes: true });
   const budget = { remaining: MAX_LIST_SCAN };
-  const entries = await Promise.all(dirents.map(async d => {
-    const full = path.join(real, d.name);
-    let ls; try { ls = await fsp.lstat(full); } catch { return null; }
-    let type = 'other';
-    let external = false;
-    let size = null;
-    if (ls.isSymbolicLink()) {
-      type = 'link';
-      try {
-        const target = await fsp.realpath(full);
-        if (!isInside(target)) external = true;
-        else {
-          const tst = await fsp.stat(target);
-          if (tst.isDirectory()) { type = 'dir'; size = await dirSize(target, budget); }
-          else if (tst.isFile()) { type = 'file'; size = tst.size; }
+  const entries = [];
+  let truncated = false;
+  let batch = [];
+  const flush = async () => {
+    if (!batch.length) return;
+    const done = await Promise.all(batch);
+    for (const e of done) if (e) entries.push(e);
+    batch = [];
+  };
+  const dh = await fsp.opendir(real);
+  try {
+    for await (const d of dh) {
+      if (entries.length + batch.length >= MAX_LIST_ENTRIES) { truncated = true; break; }
+      batch.push((async () => {
+        const full = path.join(real, d.name);
+        let ls; try { ls = await fsp.lstat(full); } catch { return null; }
+        let type = 'other';
+        let external = false;
+        let size = null;
+        if (ls.isSymbolicLink()) {
+          type = 'link';
+          try {
+            const target = await fsp.realpath(full);
+            if (!isInside(target)) external = true;
+            else {
+              const tst = await fsp.stat(target);
+              if (tst.isDirectory()) { type = 'dir'; size = await dirSize(target, budget); }
+              else if (tst.isFile()) { type = 'file'; size = tst.size; }
+            }
+          } catch { external = true; }
+        } else if (ls.isDirectory()) {
+          type = 'dir';
+          size = await dirSize(full, budget);
+        } else if (ls.isFile()) {
+          type = 'file';
+          size = ls.size;
         }
-      } catch { external = true; }
-    } else if (ls.isDirectory()) {
-      type = 'dir';
-      size = await dirSize(full, budget);
-    } else if (ls.isFile()) {
-      type = 'file';
-      size = ls.size;
+        return {
+          name: d.name, type, external,
+          size,
+          mtime: Math.round(ls.mtimeMs),
+          link: ls.isSymbolicLink(),
+        };
+      })());
+      if (batch.length >= LIST_BATCH) await flush();
     }
-    return {
-      name: d.name, type, external,
-      size,
-      mtime: Math.round(ls.mtimeMs),
-      link: ls.isSymbolicLink(),
-    };
-  }));
-  return { path: clean, entries: entries.filter(Boolean) };
+  } finally {
+    await dh.close().catch(() => {});
+  }
+  await flush();
+  return { path: clean, entries, truncated };
 }
 
 async function readFile(rel) {
   const { real, rel: clean } = await safePath(rel, { follow: true });
-  const st = await fsp.stat(real);
-  if (!st.isFile()) throw httpErr(400, 'not a file');
-  // A hardlink's path cannot prove containment (the same inode may be linked outside ROOT).
-  if (st.nlink > 1) throw httpErr(403, 'hardlinked files cannot be opened safely');
-  if (st.size > MAX_EDIT) throw httpErr(413, 'file is too large to edit (limit 2 MB)');
-  const buf = await fsp.readFile(real);
-  if (buf.includes(0)) throw httpErr(415, 'binary file');
-  let content;
-  try { content = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
-  catch { throw httpErr(415, 'file is not valid UTF-8 text'); }
-  const hash = crypto.createHash('sha256').update(buf).digest('hex');
-  return { path: clean, size: st.size, mtime: Math.round(st.mtimeMs), content, hash };
+  // Open first, fstat the handle, then read at most MAX_EDIT+1 bytes: a stat-then-readFile pair
+  // bounds nothing if a writer appends between the two (the whole grown file would be slurped).
+  // O_NONBLOCK: opening a FIFO 'r' would otherwise stall a libuv thread forever (4 = whole pool).
+  const fh = await fsp.open(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw httpErr(400, 'not a file');
+    // A hardlink's path cannot prove containment (the same inode may be linked outside ROOT).
+    if (st.nlink > 1) throw httpErr(403, 'hardlinked files cannot be opened safely');
+    if (st.size > MAX_EDIT) throw httpErr(413, 'file is too large to edit (limit 2 MB)');
+    const cap = MAX_EDIT + 1;
+    const chunks = [];
+    let total = 0;
+    const chunk = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, cap - total), total);
+      if (!bytesRead) break;
+      total += bytesRead;
+      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+      if (total > MAX_EDIT) throw httpErr(413, 'file is too large to edit (limit 2 MB)');
+    }
+    const buf = Buffer.concat(chunks, total);
+    if (buf.includes(0)) throw httpErr(415, 'binary file');
+    let content;
+    try { content = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+    catch { throw httpErr(415, 'file is not valid UTF-8 text'); }
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    return { path: clean, size: total, mtime: Math.round(st.mtimeMs), content, hash };
+  } finally { await fh.close().catch(() => {}); }
 }
 
+// Stream-hash a file with a hard byte cap (returns null past the cap) for the editor save check:
+// hashing must never slurp a replaced multi-GB file whole just to discover it changed.
+async function sha256Capped(file, cap) {
+  const fh = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile()) return null; // FIFO/device/etc: treated as "changed" by the caller, never blocks
+    const hash = crypto.createHash('sha256');
+    const chunk = Buffer.alloc(64 * 1024);
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, total);
+      if (!bytesRead) break;
+      total += bytesRead;
+      if (total > cap) return null;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    return hash.digest('hex');
+  } finally { await fh.close().catch(() => {}); }
+}
+
+// Serialize writes per resolved path: the baseHash check and the final rename must be atomic
+// with respect to other editor saves in this process, or two tabs opened on the same hash can
+// both pass the check and the last rename silently wins.
+const writeLocks = new Map();
 async function writeFile(rel, content, create = false, baseHash = null) {
+  const { real } = await safePath(rel, { follow: true });
+  const prev = writeLocks.get(real) || Promise.resolve();
+  let release;
+  const cur = new Promise(r => { release = r; });
+  const chained = prev.then(() => cur);
+  writeLocks.set(real, chained);
+  await prev.catch(() => {});
+  try {
+    return await writeFileUnlocked(rel, content, create, baseHash);
+  } finally {
+    release();
+    if (writeLocks.get(real) === chained) writeLocks.delete(real);
+  }
+}
+
+async function writeFileUnlocked(rel, content, create = false, baseHash = null) {
   if (typeof content !== 'string') throw httpErr(400, 'content must be a string');
   if (Buffer.byteLength(content) > MAX_WRITE) throw httpErr(413, 'content is too large to save (limit 5 MB)');
   const { real, rel: clean } = await safePath(rel, { follow: true });
@@ -372,8 +489,8 @@ async function writeFile(rel, content, create = false, baseHash = null) {
     // Optimistic concurrency for editor saves: refuse to silently overwrite edits made
     // elsewhere (terminal/another tab) since the file was opened.
     if (typeof baseHash === 'string' && baseHash) {
-      const current = crypto.createHash('sha256').update(await fsp.readFile(real)).digest('hex');
-      if (current !== baseHash) throw httpErr(409, 'file changed since it was opened; reload before saving');
+      const current = await sha256Capped(real, MAX_WRITE);
+      if (current === null || current !== baseHash) throw httpErr(409, 'file changed since it was opened; reload before saving');
     }
   } else if (typeof baseHash === 'string' && baseHash) {
     throw httpErr(409, 'file changed since it was opened; reload before saving');
@@ -431,7 +548,20 @@ async function rename(rel, to) {
   const pst = await fsp.stat(parent).catch(() => null);
   if (!pst || !pst.isDirectory()) throw httpErr(400, 'destination directory does not exist');
   if (await exists(dst.abs)) throw httpErr(409, 'destination already exists');
-  await fsp.rename(src.abs, dst.abs);
+  const lst = srcLst || await fsp.lstat(src.abs).catch(() => null);
+  if (lst && !lst.isDirectory()) {
+    // Claim the destination atomically for non-directories (regular files, symlinks, fifos):
+    // link() fails EEXIST instead of rename(2) silently overwriting a destination created
+    // after the exists check above. Directories keep rename() (no link() for dirs; residual race).
+    try { await fsp.link(src.abs, dst.abs); }
+    catch (e) {
+      if (e.code === 'EEXIST') throw httpErr(409, 'destination already exists');
+      throw e;
+    }
+    await fsp.unlink(src.abs);
+  } else {
+    await fsp.rename(src.abs, dst.abs);
+  }
   return { from: src.rel, to: dst.rel };
 }
 
@@ -459,9 +589,27 @@ async function moveMany(paths, to) {
           throw httpErr(400, 'cannot move a folder into itself');
         }
       }
-      const finalName = await uniqueName(dest.real, path.basename(src.abs));
-      const dstAbs = path.join(dest.real, finalName);
-      await fsp.rename(src.abs, dstAbs);
+      let finalName = await uniqueName(dest.real, path.basename(src.abs));
+      let dstAbs = path.join(dest.real, finalName);
+      if (!st.isDirectory()) {
+        // Atomic claim for non-directories (see rename()): retry with the next free name on EEXIST
+        // instead of overwriting whatever appeared at dstAbs in the meantime.
+        let claimed = false;
+        for (let attempt = 0; attempt < 10000 && !claimed; attempt++) {
+          try {
+            await fsp.link(src.abs, dstAbs);
+            claimed = true;
+          } catch (e) {
+            if (e.code !== 'EEXIST') throw e;
+            finalName = await uniqueName(dest.real, path.basename(src.abs));
+            dstAbs = path.join(dest.real, finalName);
+          }
+        }
+        if (!claimed) throw httpErr(409, 'too many files with the same name');
+        await fsp.unlink(src.abs);
+      } else {
+        await fsp.rename(src.abs, dstAbs);
+      }
       moved.push({ from: src.rel, to: path.relative(ROOT, dstAbs).split(path.sep).join('/'), name: finalName });
     } catch (e) {
       errors.push({ path: rel, error: e.message });
@@ -494,7 +642,7 @@ async function saveUpload(req, dirRel, rawName) {
   const { real } = await safePath(dirRel, { follow: true });
   const st = await fsp.stat(real);
   if (!st.isDirectory()) throw httpErr(400, 'upload target is not a directory');
-  const finalName = await uniqueName(real, name);
+  let finalName = await uniqueName(real, name);
   const tmp = path.join(real, `.files-upload-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const out = fs.createWriteStream(tmp, { flags: 'wx', mode: 0o644 });
   let size = 0;
@@ -533,10 +681,18 @@ async function saveUpload(req, dirRel, rawName) {
 }
 
 function streamFile(res, abs, name, inline) {
+  // Stat BEFORE opening: openSync(O_RDONLY) on a FIFO blocks until a writer appears, which would
+  // wedge the whole event loop before the isFile check below could ever run. The post-open
+  // fstatSync still guards the race between this stat and the open.
+  let pre;
+  try { pre = fs.statSync(abs); } catch (e) { throw httpErr(e.code === 'ENOENT' ? 404 : 500, 'cannot read file'); }
+  if (!pre.isFile()) throw httpErr(400, 'not a file');
   // Open first, then fstat the same descriptor: size and bytes streamed always agree, and a
   // hardlinked file (whose other names may live outside ROOT) is refused instead of served.
   let fd;
-  try { fd = fs.openSync(abs, 'r'); } catch (e) { throw httpErr(e.code === 'ENOENT' ? 404 : 500, 'cannot read file'); }
+  // O_NONBLOCK as well: a path swapped to a FIFO after the stat above must not block the event
+  // loop inside openSync (fstatSync right after rejects it). Regular files ignore the flag.
+  try { fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch (e) { throw httpErr(e.code === 'ENOENT' ? 404 : 500, 'cannot read file'); }
   let st;
   try { st = fs.fstatSync(fd); } catch (e) { fs.closeSync(fd); throw httpErr(500, 'cannot read file'); }
   if (!st.isFile()) { fs.closeSync(fd); throw httpErr(400, 'not a file'); }
@@ -583,7 +739,9 @@ function archive(res, abs, name) {
     }
   };
   tar.on('error', () => settle(-1));
-  tar.on('exit', code => settle(code));
+  // 'close' (not 'exit'): fires only after the child's stdio streams are fully drained, so a
+  // zero exit cannot end the response while the final pipe chunk is still in flight.
+  tar.on('close', code => settle(code));
   res.once('close', () => { if (!tar.killed) tar.kill(); });
 }
 

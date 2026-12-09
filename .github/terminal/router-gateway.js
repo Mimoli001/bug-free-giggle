@@ -42,6 +42,7 @@ const MAX_CACHE_ENTRIES = envNum('ROUTER_MAX_CACHE_ENTRIES', 32);
 const MAX_CLIENT_BUFFER_BYTES = envNum('ROUTER_MAX_CLIENT_BUFFER_BYTES', 1024 * 1024);
 const MAX_UPSTREAMS = envNum('ROUTER_MAX_UPSTREAMS', 64, { max: 10000 });
 const MAX_SUBSCRIBERS = envNum('ROUTER_MAX_SUBSCRIBERS', 8, { max: 1000 });
+const MAX_REPLAYS = envNum('ROUTER_MAX_REPLAYS', MAX_SUBSCRIBERS, { max: 1000 });
 const MAX_INFLIGHT_BODY_BYTES = MAX_REQUEST_BYTES * 4;
 const WRITE_IDLE_MS = 30 * 1000;
 
@@ -54,6 +55,7 @@ const expectedToken = crypto.createHash('sha256').update(TOKEN).digest();
 const entries = new Map(); // key -> pending or completed entry; bounded by MAX_CACHE_ENTRIES
 let retainedBytes = 0;     // all response chunks, including pending/disconnected entries
 let activeUpstreams = 0;   // tracked + untracked upstream requests currently in flight
+let activeReplays = 0;     // concurrent cache-HIT replays (bounded separately from subscribers)
 let inflightBodyBytes = 0; // request-body bytes buffered right now, across all uploads
 
 const hopByHop = new Set([
@@ -265,7 +267,11 @@ function pruneCache() {
   // Backstop: a pending entry whose upstream never started/finished (e.g. a synchronous throw
   // slipped past runUpstream) must not hold a cache slot forever.
   for (const entry of [...entries.values()]) {
-    if (!entry.done && entry.createdAt && now - entry.createdAt > UPSTREAM_TIMEOUT_MS + 60000) {
+    // Expire on inactivity, not total age: a generation that keeps streaming tokens for >16min
+    // must not be failed mid-flight just because it is old. lastActivityAt is bumped on headers
+    // and every chunk (and starts at creation for never-started pendings).
+    const lastAct = entry.lastActivityAt || entry.createdAt;
+    if (!entry.done && lastAct && now - lastAct > UPSTREAM_TIMEOUT_MS + 60000) {
       failEntry(entry, new Error('pending upstream request expired'));
     }
   }
@@ -334,6 +340,7 @@ async function pumpSubscriber(sub) {
       sub.blocked = true;
       updateUpstreamFlow(sub.entry);
       await writeChunk(sub.res, chunk);
+      sub.entry.lastActivityAt = Date.now(); // progress for a live subscriber counts as activity
       sub.blocked = false;
       if (sub.closed || sub.res.destroyed) break;
       if (fromHistory) {
@@ -411,6 +418,7 @@ function finishEntry(entry, cacheable) {
   entry.done = true;
   activeUpstreams = Math.max(0, activeUpstreams - 1);
   entry.source = null;
+  entry.request = null;
   const cacheIt = cacheable && entry.store && entry.status >= 200 && entry.status < 300;
   if (cacheIt) {
     entry.completedAt = Date.now();
@@ -431,6 +439,11 @@ function failEntry(entry, error) {
   if (entry.done) return;
   entry.done = true;
   activeUpstreams = Math.max(0, activeUpstreams - 1);
+  // Actually stop the upstream generation: dropping the reference alone left 9router generating
+  // (and the socket outside MAX_UPSTREAMS accounting) while chunks were silently discarded.
+  try { if (entry.request) entry.request.destroy(); } catch {}
+  try { if (entry.source) entry.source.destroy(); } catch {}
+  entry.request = null;
   entry.source = null;
   removeEntry(entry.key, entry);
   entry.store = false;
@@ -455,12 +468,14 @@ function runUpstream(entry, req, body) {
     headers: upstreamHeaders(req, body),
   }, response => {
     entry.source = response;
+    entry.lastActivityAt = Date.now();
     entry.status = response.statusCode || 502;
     entry.headers = response.headers;
     for (const sub of entry.subscribers) startSubscriber(sub);
 
     response.on('data', chunk => {
       if (entry.done) return;
+      entry.lastActivityAt = Date.now();
       if (entry.store) {
         if (entry.size + chunk.length > MAX_RESPONSE_BYTES ||
             retainedBytes + chunk.length > MAX_CACHE_BYTES) {
@@ -479,6 +494,7 @@ function runUpstream(entry, req, body) {
     response.on('aborted', () => failEntry(entry, new Error('upstream response was aborted')));
     response.on('error', error => failEntry(entry, error));
   });
+  entry.request = upstream;
   upstream.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
     upstream.destroy(new Error('upstream response timed out'));
   });
@@ -506,8 +522,10 @@ function makeEntry(req, body, key, store) {
     completedAt: 0,
     expiresAt: 0,
     createdAt: Date.now(),
+    lastActivityAt: Date.now(),
     refs: 0,
     source: null,
+    request: null,
     releasePending: false,
     subscribers: new Set(),
   };
@@ -591,12 +609,18 @@ async function handle(req, res) {
       // Refcount the replay: eviction must defer buffer release until this caller finishes.
       // replay() holds a local array reference, so rebinding entry.chunks on evict would free
       // the accounting while the Buffers stay alive inside this response.
+      if (activeReplays >= MAX_REPLAYS) {
+        sendJson(res, 429, 'too many concurrent cache replays', 'rate_limited', { 'Retry-After': '2' });
+        return;
+      }
       const chunks = existing.chunks;
       const status = existing.status;
       const headers = publicHeaders(existing, 'HIT', true);
       existing.refs++;
+      activeReplays++;
       try { await replay(res, status, headers, chunks); }
       finally {
+        activeReplays = Math.max(0, activeReplays - 1);
         existing.refs = Math.max(0, existing.refs - 1);
         if (existing.releasePending) releaseEntryBuffer(existing);
       }

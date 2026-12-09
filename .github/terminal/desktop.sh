@@ -92,8 +92,8 @@ disable_firewall() {
   # Loop: interrupted/concurrent starts can leave duplicate references; a single -D would leave
   # the chain referenced and the following -X (and the next start's -N) would fail.
   local i
-  for i in 1 2 3 4 5; do $SUDO iptables -D DOCKER-USER -s "$ADDRESS" -j "$CHAIN" 2>/dev/null || break; done
-  for i in 1 2 3 4 5; do $SUDO iptables -D INPUT -s "$ADDRESS" -j "$CHAIN" 2>/dev/null || break; done
+  for i in $(seq 1 100); do $SUDO iptables -D DOCKER-USER -s "$ADDRESS" -j "$CHAIN" 2>/dev/null || break; done
+  for i in $(seq 1 100); do $SUDO iptables -D INPUT -s "$ADDRESS" -j "$CHAIN" 2>/dev/null || break; done
   $SUDO iptables -F "$CHAIN" 2>/dev/null || true
   $SUDO iptables -X "$CHAIN" 2>/dev/null || true
 }
@@ -225,16 +225,19 @@ start() {
   local master account_password
   master=$(cat "$WORK/desktop-master-token")
   account_password="${DESKTOP_PASSWORD:-${TTYD_PASS:-$master}}"
-  if ! docker run -d --name "$CNAME" --init --shm-size=2g \
+  # Secrets via a mode-600 env file, not docker-run argv (visible in /proc/<pid>/cmdline).
+  (umask 077; { printf 'PASSWD=%s\n' "$account_password"; printf 'SELKIES_MASTER_TOKEN=%s\n' "$master"; } > "$WORK/desktop.env")
+  chmod 600 "$WORK/desktop.env" 2>/dev/null || true
+  if ! docker run -d --name "$CNAME" --init --shm-size=2g --env-file "$WORK/desktop.env" \
       --network "$NETWORK" --ip "$ADDRESS" -p "127.0.0.1:$PORT:8080" \
       -v "$STATE_DIR/workspaces:/workspaces" \
       -v "$STATE_DIR/desktop/home:/home/ubuntu" \
       -v "$STATE_DIR/persist:/persist" \
       -v "$WORK/desktop-tokens.json:/etc/selkies/tokens.json:ro" \
-      -e HOME=/home/ubuntu -e USER=ubuntu -e PASSWD="$account_password" \
+      -e HOME=/home/ubuntu -e USER=ubuntu \
       -e SELKIES_ENABLE_HTTPS=false -e SELKIES_PUBLIC=true -e SELKIES_PORT=8080 \
       -e SELKIES_SUBFOLDER=/desktop -e SELKIES_MODE=websockets -e SELKIES_ENABLE_DUAL_MODE=false \
-      -e SELKIES_MASTER_TOKEN="$master" -e SELKIES_TOKENS_FILE=/etc/selkies/tokens.json \
+      -e SELKIES_TOKENS_FILE=/etc/selkies/tokens.json \
       -e SELKIES_ENABLE_BASIC_AUTH=false -e SELKIES_COMMAND_ENABLED=false \
       -e SELKIES_ENABLE_SHARING=false -e SELKIES_ENABLE_SHARED=false -e SELKIES_ENABLE_COLLAB=false \
       -e SELKIES_ENABLE_PLAYER2=false -e SELKIES_ENABLE_PLAYER3=false -e SELKIES_ENABLE_PLAYER4=false \

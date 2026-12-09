@@ -121,6 +121,7 @@ jobs:
         run: bash .github/terminal/terminal.sh restore
 
       - name: Boot containers, web terminal, desktop and tunnel
+        timeout-minutes: 60
         run: |
           tries=0
           while ! grep -qx done /tmp/pull.log 2>/dev/null; do
@@ -219,10 +220,22 @@ jobs:
       # The save subprocess is itself bounded (SAVE_TIMEOUT, default 600s); give the step room
       # for a large state upload after a job timeout. A manual Cancel still force-kills sooner.
       - name: Final save
+        id: finalsave
         if: always() && steps.hold.outputs.saved != 'true'
         timeout-minutes: 15
         run: bash .github/terminal/terminal.sh final
 
+      # Chain when hold's own final save succeeded (chain=true), OR when hold FAILED at its
+      # internal final save but the retry above succeeded — otherwise a transient failure in
+      # hold's final() would end the session with no successor. A user-cancelled hold has
+      # outcome 'cancelled' (not 'failure') and deliberately does not chain.
       - name: Continue in a fresh run
-        if: always() && steps.hold.outputs.chain == 'true'
-        run: gh workflow run terminal.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f clone="$CLONE"
+        if: always() && (steps.hold.outputs.chain == 'true' || (steps.finalsave.outcome == 'success' && steps.hold.outcome == 'failure'))
+        run: |
+          for attempt in 1 2 3; do
+            gh workflow run terminal.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f clone="$CLONE" && exit 0
+            echo "workflow dispatch attempt $attempt failed; retrying in 5s"
+            sleep 5
+          done
+          echo "::error title=Session chain::could not dispatch the successor run after 3 attempts"
+          exit 1

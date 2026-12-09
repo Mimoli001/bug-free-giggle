@@ -33,6 +33,9 @@ configure() {
   "$TMUX_CMD" set-option -g set-clipboard on
   "$TMUX_CMD" set-option -g history-limit 50000
   "$TMUX_CMD" set-option -g escape-time 10
+  # Panes follow the attached client's size explicitly (defense-in-depth alongside the
+  # client's geometry sync; this is tmux's default, but never rely on a default).
+  "$TMUX_CMD" set-option -g window-size latest 2>/dev/null || true
 }
 
 # Assign each captured opencode pane a session from its own project's session list.
@@ -61,18 +64,23 @@ active_data = active_raw.get("data") if isinstance(active_raw, dict) else active
 active = set(active_data.keys()) if isinstance(active_data, dict) else set()
 
 panes = []
-with open(panes_file, encoding="utf-8") as fh:
-    for line in fh:
-        line = line.rstrip("\n")
-        if "\t" in line:
-            sess, cwd = line.split("\t", 1)
-            panes.append((sess, cwd))
+with open(panes_file, "rb") as fh:
+    parts = fh.read().split(b"\0")  # NUL-delimited records: cwd may legitimately contain tabs/newlines
+for i in range(0, len(parts) - 1, 2):
+    sess = parts[i].decode("utf-8", "surrogateescape")
+    cwd = parts[i + 1].decode("utf-8", "surrogateescape")
+    if sess:
+        panes.append((sess, cwd))
 
-def candidates(sess, cwd):
-    raw = load(os.path.join(capdir, sess + ".json"), [])
+def load_list(sess):
+    raw = load(os.path.join(capdir, sess + ".json"), None)
     if isinstance(raw, dict):
         raw = raw.get("data") or []
-    if not isinstance(raw, list):
+    return raw if isinstance(raw, list) else None
+
+def candidates(sess, cwd):
+    raw = load_list(sess)
+    if raw is None:
         return []
     valid = [s for s in raw if isinstance(s, dict) and s.get("id")]
     exact = [s for s in valid if s.get("directory") == cwd]
@@ -83,6 +91,11 @@ assigned, chosen = set(), {}
 def pick(sess, cwd, only_active):
     pool = [s for s in candidates(sess, cwd)
             if s["id"] not in assigned and (not only_active or s["id"] in active)]
+    if only_active:
+        # A BUSY assignment drives the continuation prompt: require an exact directory match
+        # when the session records one, so a worktree/subdir mismatch cannot prompt the
+        # wrong session. (Idle assignment below may still fall back to the project's list.)
+        pool = [s for s in pool if s.get("directory") in (None, cwd)]
     if not pool:
         return
     best = max(pool, key=lambda s: s.get("updated") or 0)
@@ -96,7 +109,15 @@ for sess, cwd in panes:
         pick(sess, cwd, False)
 
 for sess, _cwd in panes:
-    for suffix in (".session", ".busy"):
+    if load_list(sess) is None:
+        # Capture failed (timeout/unparseable): preserve the existing markers rather than
+        # erasing the only record of which session this pane had (same policy as no-server).
+        continue
+    # A pending continuation (restore scheduled it, verdict not reached yet) preserves the
+    # busy marker across this snapshot: the session is not in the active set yet, so
+    # re-deriving busy from `active` alone would silently lose the pending continuation.
+    pending = os.path.exists(os.path.join(state, sess + ".pending"))
+    for suffix in ((".session",) if pending else (".session", ".busy")):
         try:
             os.remove(os.path.join(state, sess + suffix))
         except OSError:
@@ -157,15 +178,16 @@ snapshot() {
       mv "$STATE/$sess.app.tmp" "$STATE/$sess.app"
       restored=$((restored + 1))
       if [ -n "$capdir" ]; then
-        printf '%s\t%s\n' "$sess" "$cwd" >> "$panes_file"
-        # Clear stale markers NOW: if this snapshot is killed before assignment runs, the pane
-        # must not carry a previous session/busy marker into the saved state.
-        rm -f "$STATE/$sess.session" "$STATE/$sess.busy"
+        printf '%s\0%s\0' "$sess" "$cwd" >> "$panes_file"
+        # Stale .session/.busy markers are cleared by assign_captured_sessions ONLY for panes
+        # whose captured session list parsed successfully; on capture failure they are preserved.
         cache_key=$(printf '%s' "$cwd" | sha256sum 2>/dev/null | cut -d' ' -f1)
         if [ -n "$cache_key" ] && [ -f "$capdir/cwd-$cache_key.json" ]; then
           cp "$capdir/cwd-$cache_key.json" "$capdir/$sess.json"
         else
           (cd "$cwd" && timeout 5 opencode session list --max-count 100 --format json \
+            >"$capdir/$sess.json" 2>/dev/null) || true
+          [ ! -s "$capdir/$sess.json" ] && (cd "$cwd" && timeout 5 opencode session list --max-count 100 --format json \
             >"$capdir/$sess.json" 2>/dev/null) || true
           [ -n "$cache_key" ] && cp "$capdir/$sess.json" "$capdir/cwd-$cache_key.json" 2>/dev/null || true
         fi
@@ -191,12 +213,12 @@ snapshot() {
 # after restore; every step is re-checked so a session the user has since finished, stopped, or
 # manually resumed never receives a duplicate prompt.
 continue_after_restore() {
-  local sess="$1" sid="$2" cwd="$3" tmp="" cmd="" try
+  local sess="$1" sid="$2" cwd="$3" tmp="" cmd="" try active_rc=0
   printf '[terminal] continue-check: %s session=%s cwd=%s\n' "$sess" "$sid" "$cwd"
   tmp=$(mktemp "${TMPDIR:-/tmp}/terminal-continue.XXXXXX" 2>/dev/null || true)
   [ -n "$tmp" ] || return 0
   # Expand now: an quoted trap would reference the function-local $tmp after it has gone out of scope.
-  trap "rm -f '$tmp' '$tmp.active' '$tmp.msg'" EXIT
+  trap "rm -f '$tmp' '$tmp.active' '$tmp.msg' '$STATE/$sess.pending' '$STATE/$sess.busy'" EXIT
   local ready=0
   for try in $(seq 1 30); do
     if ! "$TMUX_CMD" has-session -t "=$sess" 2>/dev/null; then
@@ -215,18 +237,31 @@ continue_after_restore() {
   [ "$ready" = 1 ] || { printf '[terminal] continue-check: session API unreachable; not continuing\n'; return 0; }
 
   # Already running (the user resumed it by hand after reopening): never double-prompt.
-  if (cd "$cwd" && timeout 10 opencode api get /api/session/active >"$tmp.active" 2>/dev/null) \
-     && python3 - "$tmp.active" "$sid" <<'PY' 2>/dev/null
+  # Fail closed on the fetch itself: previously ANY failure (timeout/API down) fell through to
+  # the history guard and could prompt into a possibly-busy session. Only a successfully
+  # fetched active-set that does NOT contain this session may proceed.
+  if ! (cd "$cwd" && timeout 10 opencode api get /api/session/active >"$tmp.active" 2>/dev/null); then
+    printf '[terminal] continue-check: could not query active sessions; not continuing (fail-closed)\n'
+    return 0
+  fi
+  active_rc=0
+  python3 - "$tmp.active" "$sid" <<'PY' 2>/dev/null || active_rc=$?
 import json, sys
 try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
-    raise SystemExit(1)
+    raise SystemExit(2)  # fetched but unparseable: fail closed below, distinct from "not active"
 active = data.get("data") if isinstance(data, dict) else data
 raise SystemExit(0 if isinstance(active, dict) and sys.argv[2] in active else 1)
 PY
-  then
+  if [ "$active_rc" -eq 0 ]; then
     printf '[terminal] continue-check: session %s is already running; leaving it alone\n' "$sid"
+    return 0
+  fi
+  if [ "$active_rc" -ne 1 ]; then
+    # rc 2 = unparseable response; anything else (127/137/...) = the check itself failed.
+    # Only a definitive rc=1 (fetched successfully, session not in the active set) may proceed.
+    printf '[terminal] continue-check: active-session check inconclusive (rc=%s); not continuing (fail-closed)\n' "$active_rc"
     return 0
   fi
 
@@ -248,7 +283,16 @@ except Exception:
 items = data.get("data") if isinstance(data, dict) else data
 if not isinstance(items, list):
     print("done"); raise SystemExit
-for msg in items:  # newest first
+def _ts(m):
+    if not isinstance(m, dict):
+        return 0
+    for k in ("createdAt", "timestamp", "time", "updatedAt"):
+        v = m.get(k)
+        if isinstance(v, (int, float)):
+            return v
+    return 0
+items = sorted(items, key=_ts, reverse=True)  # newest first, regardless of API order
+for msg in items:
     if isinstance(msg, dict) and msg.get("type") == "assistant":
         finish = msg.get("finish")
         print("done" if finish and finish != "error" and not msg.get("error") else "prompt")
@@ -300,7 +344,9 @@ restore() {
             else
               nohup bash "$0" continue "$sess" "$sid" "$cwd" >>"$STATE/$sess.continue.log" 2>&1 </dev/null &
             fi
-            rm -f "$STATE/$sess.busy"   # schedule once; the next snapshot re-derives it live
+            # Keep .busy and mark the continuation pending: the detached checker clears both
+            # only when it reaches a verdict, so a snapshot taken before then cannot lose it.
+            : > "$STATE/$sess.pending"
           fi
         else
           printf '[terminal] restore: opencode is unavailable; opening a shell in %s\n' "$sess" >&2
