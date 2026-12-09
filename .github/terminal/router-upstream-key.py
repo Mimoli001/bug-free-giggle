@@ -8,11 +8,15 @@ committed to this repository or printed by boot logs.
 
 Usage: router-upstream-key.py <data.sqlite> [machine-id-file]
 Prints the key on stdout, or nothing when the database/schema is not usable yet. Idempotent:
-an existing active key named "gateway-public" is reused as-is.
+an existing active key named "gateway-public" is reused as-is. The database is opened read-write
+without creating it, and select+insert run under BEGIN IMMEDIATE so concurrent callers cannot
+both create a key. Diagnostics on stderr never contain the key.
 """
+import os
 import secrets
 import sqlite3
 import sys
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 
@@ -31,18 +35,26 @@ def main() -> int:
                 machine_id = fh.read().strip() or machine_id
         except OSError:
             pass
+    if not os.path.isfile(db_path):
+        print("router-upstream-key: database not created yet", file=sys.stderr)
+        return 0
+    con = None
     try:
-        con = sqlite3.connect(db_path, timeout=10)
+        uri = "file:" + urllib.request.pathname2url(db_path) + "?mode=rw"
+        con = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+        con.execute("pragma busy_timeout=10000")
+        columns = {row[1] for row in con.execute("pragma table_info(apiKeys)")}
+        if not REQUIRED_COLUMNS.issubset(columns):
+            print("router-upstream-key: apiKeys schema not ready", file=sys.stderr)
+            return 0
+        con.execute("BEGIN IMMEDIATE")
         try:
-            con.execute("pragma busy_timeout=10000")
-            columns = {row[1] for row in con.execute("pragma table_info(apiKeys)")}
-            if not REQUIRED_COLUMNS.issubset(columns):
-                return 0
             row = con.execute(
                 "select key from apiKeys where name=? and isActive=1 order by createdAt limit 1",
                 (KEY_NAME,),
             ).fetchone()
             if row and row[0]:
+                con.execute("COMMIT")
                 print(row[0])
                 return 0
             key = "sk-" + secrets.token_hex(16)
@@ -52,13 +64,21 @@ def main() -> int:
                 " values(?,?,?,?,1,?,0,'[]')",
                 (str(uuid.uuid4()), key, KEY_NAME, machine_id, created_at),
             )
-            con.commit()
+            con.execute("COMMIT")
             print(key)
             return 0
-        finally:
-            con.close()
-    except Exception:
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+    except Exception as error:
+        print(f"router-upstream-key: {type(error).__name__}: {error}", file=sys.stderr)
         return 0
+    finally:
+        if con is not None:
+            con.close()
 
 
 if __name__ == "__main__":

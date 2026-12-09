@@ -139,7 +139,7 @@ restore() {
   for try in 1 2 3; do
     if err=$(timeout 30 gh release view "$TAG" -R "$REPO" 2>&1 >/dev/null); then release_exists=1; break; fi
     err_lc=$(printf '%s' "$err" | tr 'A-Z' 'a-z')
-    case "$err_lc" in *not\ found*|*404*) release_exists=0; break;; esac
+    case "$err_lc" in *not\ found*) release_exists=0; break;; esac
     sleep 2
   done
   if [ "$release_exists" = 1 ]; then
@@ -549,7 +549,9 @@ boot() {
     local router_upstream_key="" router_db="" key_try
     for key_try in 1 2 3 4 5; do
       docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:20128/v1/models 2>/dev/null || true
-      router_db=$($SUDO find "$STATE_DIR/persist/9router" -name 'data.sqlite' -print -quit 2>/dev/null || true)
+      router_db=""
+      [ -f "$STATE_DIR/persist/9router/db/data.sqlite" ] && router_db="$STATE_DIR/persist/9router/db/data.sqlite"
+      [ -n "$router_db" ] || router_db=$($SUDO find "$STATE_DIR/persist/9router/db" -maxdepth 1 -name 'data.sqlite' -print -quit 2>/dev/null || true)
       [ -n "$router_db" ] || { sleep 1; continue; }
       router_upstream_key=$($SUDO python3 "$here/router-upstream-key.py" \
         "$router_db" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)

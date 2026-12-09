@@ -11,6 +11,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
@@ -23,7 +24,7 @@ const arg = (name, def) => {
 };
 
 const ROOT = fs.realpathSync(path.resolve(arg('root', '/workspaces')));
-const INDEX = arg('html', path.join(__dirname, 'index.html'));
+const INDEX = arg('html', path.join(__dirname, 'files.html'));
 const PORT = parseInt(arg('port', '7697'), 10);
 const HOST = arg('host', '127.0.0.1');
 
@@ -122,21 +123,43 @@ const CKPT_TRIGGER = path.join(ROOT, '.save-now');
 const CKPT_STATUS = path.join(ROOT, '.checkpoint-status.json');
 const CKPT_LOG = path.join(ROOT, '.checkpoint.log');
 
+// Read at most the last `maxBytes` of a checkpoint file, refusing symlinks/non-regular files:
+// these fixed paths must never become a confinement bypass if something plants a link there,
+// and a huge log must not be slurped whole just to show its tail.
+async function ckptReadTail(file, maxBytes) {
+  let st;
+  try { st = await fsp.lstat(file); } catch { return null; }
+  if (!st.isFile() || st.isSymbolicLink()) return null;
+  const fh = await fsp.open(file, 'r');
+  try {
+    const start = Math.max(0, st.size - maxBytes);
+    const buf = Buffer.alloc(st.size - start);
+    await fh.read(buf, 0, buf.length, start);
+    return buf.toString('utf8');
+  } finally { await fh.close().catch(() => {}); }
+}
+
 async function checkpointStatus() {
   const status = { state: 'idle', msg: 'No checkpoint requested yet', ts: 0 };
-  try {
-    const parsed = JSON.parse(await fsp.readFile(CKPT_STATUS, 'utf8'));
-    if (parsed && typeof parsed === 'object') Object.assign(status, parsed);
-  } catch {}
+  const stText = await ckptReadTail(CKPT_STATUS, 64 * 1024);
+  if (stText) {
+    try {
+      const parsed = JSON.parse(stText);
+      if (parsed && typeof parsed === 'object') Object.assign(status, parsed);
+    } catch {}
+  }
   let log = [];
-  try {
-    const text = await fsp.readFile(CKPT_LOG, 'utf8');
-    log = text.split('\n').filter(Boolean).slice(-120);
-  } catch {}
+  const logText = await ckptReadTail(CKPT_LOG, 256 * 1024);
+  if (logText) log = logText.split('\n').filter(Boolean).slice(-120);
   return { ...status, log };
 }
 
 async function requestCheckpoint() {
+  // Replace a planted symlink at the trigger path instead of writing through it.
+  try {
+    const lst = await fsp.lstat(CKPT_TRIGGER);
+    if (lst.isSymbolicLink()) await fsp.unlink(CKPT_TRIGGER);
+  } catch {}
   await fsp.writeFile(CKPT_TRIGGER, '', 'utf8');
   return checkpointStatus();
 }
@@ -225,38 +248,92 @@ function readBody(req, max) {
 }
 async function readJson(req) {
   const buf = await readBody(req, MAX_JSON);
-  try { return JSON.parse(buf.toString('utf8') || '{}'); } catch { throw httpErr(400, 'invalid JSON body'); }
+  let parsed;
+  try { parsed = JSON.parse(buf.toString('utf8') || '{}'); } catch { throw httpErr(400, 'invalid JSON body'); }
+  if (parsed === null) return {};
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) throw httpErr(400, 'JSON body must be an object');
+  return parsed;
 }
 
 function disposition(name, inline) {
   const safe = name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
-  return `${inline ? 'inline' : 'attachment'}; filename="${safe}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  // Strict RFC 5987 encoding: encodeURIComponent leaves ' ( ) * unescaped, which are not attr-chars.
+  const encoded = encodeURIComponent(name).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `${inline ? 'inline' : 'attachment'}; filename="${safe}"; filename*=UTF-8''${encoded}`;
 }
 
 /* ------------------------------------------------------------------ api */
+
+// Recursive folder sizes are computed for display/sorting, but a listing must never turn into a
+// full-tree scan (a node_modules or .git can have tens of thousands of entries). All folders in
+// one listing share this entry budget; when it runs out (or a subfolder is unreadable) the size
+// is reported as null and the UI shows "—" instead of a wrong partial total.
+const MAX_LIST_SCAN = 30000;
+
+async function dirSize(rootAbs, budget) {
+  let total = 0;
+  let incomplete = false;
+  const stack = [rootAbs];
+  while (stack.length && !incomplete) {
+    const dir = stack.pop();
+    let dirents;
+    try { dirents = await fsp.readdir(dir, { withFileTypes: true }); }
+    catch { incomplete = true; break; }
+    for (const d of dirents) {
+      if (--budget.remaining < 0) { incomplete = true; break; }
+      const full = path.join(dir, d.name);
+      if (d.isDirectory()) {
+        stack.push(full);
+      } else if (d.isFile()) {
+        try { total += (await fsp.lstat(full)).size; }
+        catch { incomplete = true; break; }
+      } else if (!d.isSymbolicLink()) {
+        // Unknown Dirent type (some filesystems): classify via lstat, still never following links.
+        try {
+          const ls = await fsp.lstat(full);
+          if (ls.isDirectory()) stack.push(full);
+          else if (ls.isFile()) total += ls.size;
+        } catch { incomplete = true; break; }
+      }
+      // Symlinks inside the tree are not followed: following them could escape ROOT or cycle.
+    }
+  }
+  return incomplete ? null : total;
+}
 
 async function listDir(rel) {
   const { real, rel: clean } = await safePath(rel, { follow: true });
   const st = await fsp.stat(real);
   if (!st.isDirectory()) throw httpErr(400, 'not a directory');
   const dirents = await fsp.readdir(real, { withFileTypes: true });
+  const budget = { remaining: MAX_LIST_SCAN };
   const entries = await Promise.all(dirents.map(async d => {
     const full = path.join(real, d.name);
     let ls; try { ls = await fsp.lstat(full); } catch { return null; }
     let type = 'other';
     let external = false;
+    let size = null;
     if (ls.isSymbolicLink()) {
       type = 'link';
       try {
         const target = await fsp.realpath(full);
         if (!isInside(target)) external = true;
-        else type = (await fsp.stat(target)).isDirectory() ? 'dir' : 'file';
+        else {
+          const tst = await fsp.stat(target);
+          if (tst.isDirectory()) { type = 'dir'; size = await dirSize(target, budget); }
+          else if (tst.isFile()) { type = 'file'; size = tst.size; }
+        }
       } catch { external = true; }
-    } else if (ls.isDirectory()) type = 'dir';
-    else if (ls.isFile()) type = 'file';
+    } else if (ls.isDirectory()) {
+      type = 'dir';
+      size = await dirSize(full, budget);
+    } else if (ls.isFile()) {
+      type = 'file';
+      size = ls.size;
+    }
     return {
       name: d.name, type, external,
-      size: ls.isDirectory() ? 0 : ls.size,
+      size,
       mtime: Math.round(ls.mtimeMs),
       link: ls.isSymbolicLink(),
     };
@@ -268,16 +345,19 @@ async function readFile(rel) {
   const { real, rel: clean } = await safePath(rel, { follow: true });
   const st = await fsp.stat(real);
   if (!st.isFile()) throw httpErr(400, 'not a file');
+  // A hardlink's path cannot prove containment (the same inode may be linked outside ROOT).
+  if (st.nlink > 1) throw httpErr(403, 'hardlinked files cannot be opened safely');
   if (st.size > MAX_EDIT) throw httpErr(413, 'file is too large to edit (limit 2 MB)');
   const buf = await fsp.readFile(real);
   if (buf.includes(0)) throw httpErr(415, 'binary file');
   let content;
   try { content = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
   catch { throw httpErr(415, 'file is not valid UTF-8 text'); }
-  return { path: clean, size: st.size, mtime: Math.round(st.mtimeMs), content };
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
+  return { path: clean, size: st.size, mtime: Math.round(st.mtimeMs), content, hash };
 }
 
-async function writeFile(rel, content, create = false) {
+async function writeFile(rel, content, create = false, baseHash = null) {
   if (typeof content !== 'string') throw httpErr(400, 'content must be a string');
   if (Buffer.byteLength(content) > MAX_WRITE) throw httpErr(413, 'content is too large to save (limit 5 MB)');
   const { real, rel: clean } = await safePath(rel, { follow: true });
@@ -289,13 +369,37 @@ async function writeFile(rel, content, create = false) {
   if (existed) {
     const st = await fsp.lstat(real);
     if (st.isDirectory()) throw httpErr(400, 'cannot write to a directory');
+    // Optimistic concurrency for editor saves: refuse to silently overwrite edits made
+    // elsewhere (terminal/another tab) since the file was opened.
+    if (typeof baseHash === 'string' && baseHash) {
+      const current = crypto.createHash('sha256').update(await fsp.readFile(real)).digest('hex');
+      if (current !== baseHash) throw httpErr(409, 'file changed since it was opened; reload before saving');
+    }
+  } else if (typeof baseHash === 'string' && baseHash) {
+    throw httpErr(409, 'file changed since it was opened; reload before saving');
   }
   const mode = existed ? ((await fsp.stat(real).then(s => s.mode & 0o777).catch(() => 0o644)) || 0o644) : 0o644;
-  const tmp = path.join(parent, `.files-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  await fsp.writeFile(tmp, content, { mode });
-  try { await fsp.rename(tmp, real); }
-  catch (e) { await fsp.unlink(tmp).catch(() => {}); throw e; }
-  return { path: clean, size: Buffer.byteLength(content) };
+  const tmp = path.join(parent, `.files-tmp-${process.pid}-${crypto.randomUUID()}`);
+  try {
+    await fsp.writeFile(tmp, content, { mode, flags: 'wx' });
+    if (create) {
+      // Claim the new name atomically: link() fails with EEXIST instead of overwriting a file
+      // created after the existence check above.
+      try { await fsp.link(tmp, real); }
+      catch (e) {
+        if (e.code === 'EEXIST') throw httpErr(409, 'already exists');
+        throw e;
+      }
+      await fsp.unlink(tmp).catch(() => {});
+    } else {
+      await fsp.rename(tmp, real);
+    }
+  } catch (e) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw e;
+  }
+  const hash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+  return { path: clean, size: Buffer.byteLength(content), hash };
 }
 
 async function mkdir(rel) {
@@ -313,6 +417,16 @@ async function rename(rel, to) {
   if (dst.abs === ROOT) throw httpErr(400, 'invalid destination');
   if (dst.abs === src.abs) return { from: src.rel, to: dst.rel };
   if (dst.abs.startsWith(src.abs + path.sep)) throw httpErr(400, 'cannot move a directory into itself');
+  // Same check through resolved paths, so a symlink alias cannot smuggle a directory into itself.
+  const srcLst = await fsp.lstat(src.abs).catch(() => null);
+  if (srcLst && srcLst.isDirectory()) {
+    const srcReal = await fsp.realpath(src.abs).catch(() => src.abs);
+    const dstParentReal = await fsp.realpath(path.dirname(dst.abs)).catch(() => path.dirname(dst.abs));
+    const dstReal = path.join(dstParentReal, path.basename(dst.abs));
+    if (dstReal === srcReal || dstReal.startsWith(srcReal + path.sep)) {
+      throw httpErr(400, 'cannot move a folder into itself');
+    }
+  }
   const parent = path.dirname(dst.abs);
   const pst = await fsp.stat(parent).catch(() => null);
   if (!pst || !pst.isDirectory()) throw httpErr(400, 'destination directory does not exist');
@@ -396,7 +510,20 @@ async function saveUpload(req, dirRel, rawName) {
       out.on('finish', resolve);
       req.pipe(out);
     });
-    await fsp.rename(tmp, path.join(real, finalName));
+    // Claim the destination atomically with link(): if a same-named file appeared after
+    // uniqueName() ran, pick the next free name instead of overwriting it via rename().
+    let claimed = false;
+    for (let attempt = 0; attempt < 10000 && !claimed; attempt++) {
+      try {
+        await fsp.link(tmp, path.join(real, finalName));
+        claimed = true;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        finalName = await uniqueName(real, name);
+      }
+    }
+    if (!claimed) throw httpErr(409, 'too many files with the same name');
+    await fsp.unlink(tmp).catch(() => {});
   } catch (e) {
     out.destroy();
     await fsp.unlink(tmp).catch(() => {});
@@ -406,9 +533,14 @@ async function saveUpload(req, dirRel, rawName) {
 }
 
 function streamFile(res, abs, name, inline) {
+  // Open first, then fstat the same descriptor: size and bytes streamed always agree, and a
+  // hardlinked file (whose other names may live outside ROOT) is refused instead of served.
+  let fd;
+  try { fd = fs.openSync(abs, 'r'); } catch (e) { throw httpErr(e.code === 'ENOENT' ? 404 : 500, 'cannot read file'); }
   let st;
-  try { st = fs.statSync(abs); } catch (e) { throw httpErr(e.code === 'ENOENT' ? 404 : 500, 'cannot read file'); }
-  if (!st.isFile()) throw httpErr(400, 'not a file');
+  try { st = fs.fstatSync(fd); } catch (e) { fs.closeSync(fd); throw httpErr(500, 'cannot read file'); }
+  if (!st.isFile()) { fs.closeSync(fd); throw httpErr(400, 'not a file'); }
+  if (st.nlink > 1) { fs.closeSync(fd); throw httpErr(403, 'hardlinked files cannot be served safely'); }
   const type = MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
   const headers = {
     'Content-Type': type, 'Content-Length': st.size, 'Cache-Control': 'no-store',
@@ -417,21 +549,42 @@ function streamFile(res, abs, name, inline) {
   // An uploaded SVG opened directly must not run script on this origin.
   if (inline) headers['Content-Security-Policy'] = 'sandbox';
   res.writeHead(200, headers);
-  const rs = fs.createReadStream(abs);
+  const rs = fs.createReadStream(null, { fd, autoClose: true });
   rs.on('error', () => { try { res.destroy(); } catch {} });
+  res.once('close', () => { try { rs.destroy(); } catch {} });
   rs.pipe(res);
 }
 
+let activeArchives = 0;
 function archive(res, abs, name) {
+  if (activeArchives >= 2) throw httpErr(429, 'too many archive requests');
+  activeArchives++;
   const parent = path.dirname(abs), base = path.basename(abs);
-  const tar = spawn('tar', ['-czf', '-', '-C', parent, '--', base], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const tar = spawn('tar', ['-czf', '-', '-C', parent, '--', base], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  tar.stderr.on('data', d => { if (stderr.length < 4096) stderr += d.toString(); });
   res.writeHead(200, {
     'Content-Type': 'application/gzip', 'Cache-Control': 'no-store',
     'Content-Disposition': disposition(name + '.tar.gz', false),
   });
-  tar.stdout.pipe(res);
-  tar.on('error', () => { try { res.destroy(); } catch {} });
-  res.on('close', () => tar.kill());
+  tar.stdout.pipe(res, { end: false });
+  let settled = false;
+  const settle = (code) => {
+    if (settled) return;
+    settled = true;
+    activeArchives = Math.max(0, activeArchives - 1);
+    if (code !== 0) {
+      // Never end the response cleanly: a truncated gzip must look like a failed download,
+      // not a successful one with silent holes.
+      console.error('[files] archive failed (code ' + code + '): ' + stderr.trim());
+      try { res.destroy(); } catch {}
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  };
+  tar.on('error', () => settle(-1));
+  tar.on('exit', code => settle(code));
+  res.once('close', () => { if (!tar.killed) tar.kill(); });
 }
 
 /* ------------------------------------------------------------------ server */
@@ -452,6 +605,7 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://files');
   let p = url.pathname.replace(/^\/files(?=\/|$)/, '') || '/';
   if (!p.startsWith('/')) p = '/' + p;
+  if (p.length > 1) p = p.replace(/\/+$/, '');
 
   if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
     let html;
@@ -476,7 +630,7 @@ async function handle(req, res) {
 
   if (p === '/api/write' && req.method === 'PUT') {
     const body = await readJson(req);
-    return json(res, 200, { ok: true, ...(await writeFile(q.get('path') || '', body.content, q.get('create') === '1')) });
+    return json(res, 200, { ok: true, ...(await writeFile(q.get('path') || '', body.content, q.get('create') === '1', body.baseHash || null)) });
   }
   if (p === '/api/mkdir' && req.method === 'POST') {
     const body = await readJson(req);
@@ -523,7 +677,7 @@ function routeLabel() {
   return parts.slice(-2).join('/');
 }
 
-const FS_CODES = { ENOENT: 404, EACCES: 403, EPERM: 403, ENOTDIR: 400, EISDIR: 400, EEXIST: 409, ENOSPC: 507, ENAMETOOLONG: 400 };
+const FS_CODES = { ENOENT: 404, EACCES: 403, EPERM: 403, ENOTDIR: 400, EISDIR: 400, EEXIST: 409, ENOSPC: 507, ENAMETOOLONG: 400, EINVAL: 400, ELOOP: 400, EXDEV: 400, EFBIG: 413, EDQUOT: 507 };
 const server = http.createServer((req, res) => {
   handle(req, res).catch(e => {
     if (res.headersSent) { try { res.destroy(); } catch {} return; }

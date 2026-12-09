@@ -37,23 +37,31 @@ DOMAIN="$(clean "${CF_DOMAIN:-}" | tr 'A-Z' 'a-z')"
 DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"; DOMAIN="${DOMAIN%.}"
 [ -n "$DOMAIN" ] || die "CF_DOMAIN is empty"
 SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
+# Operator-controlled but still validated: these values go into API query strings and DNS names.
+printf %s "$DOMAIN" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
+  || die "invalid CF_DOMAIN: $DOMAIN"
+printf %s "$SUB" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' || die "invalid CF_SUBDOMAIN: $SUB"
+urienc() { jq -rn --arg v "$1" '$v | @uri'; }
 echo "::add-mask::$TOKEN"
 
 # Pick the auth scheme from the token shape, not from CF_EMAIL alone. A Global API Key is exactly
 # 37 hex chars; anything else is an API Token and MUST use "Authorization: Bearer". Otherwise
 # Cloudflare answers 6003 / 6103 "Invalid format for X-Auth-Key header" and no tunnel is created.
 if [ -n "$EMAIL" ] && printf %s "$TOKEN" | grep -Eq '^[0-9a-fA-F]{37}$'; then
-  AUTH=(-H "X-Auth-Email: $EMAIL" -H "X-Auth-Key: $TOKEN")
+  AUTH_CONF=$(printf 'header = "X-Auth-Email: %s"\nheader = "X-Auth-Key: %s"\n' "$EMAIL" "$TOKEN")
   log "using Global API Key auth ($EMAIL)"
 else
-  AUTH=(-H "Authorization: Bearer $TOKEN")
+  AUTH_CONF=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN")
   [ -n "$EMAIL" ] && log "CF_EMAIL is set but the token is not a Global API Key; using Bearer token auth"
 fi
+# Credentials live in a mode-600 curl config file, never in curl's argv (visible in /proc).
+CF_CURL_CONF="$WORK/.cf-curl.conf"
+( umask 077; printf '%s' "$AUTH_CONF" > "$CF_CURL_CONF" )
 
 # cf METHOD PATH [curl args...]  -> JSON body on stdout; fails (with Cloudflare's message) on success:false
 cf() {
   local method="$1" path="$2" out; shift 2
-  out=$(curl -sS -m 30 -X "$method" "$API$path" "${AUTH[@]}" -H 'Content-Type: application/json' "$@") \
+  out=$(curl -sS -m 30 -K "$CF_CURL_CONF" -X "$method" "$API$path" -H 'Content-Type: application/json' "$@") \
     || die "network error calling $method $path"
   if [ "$(printf %s "$out" | jq -r '.success // false' 2>/dev/null)" != true ]; then
     log "API $method $path failed: $(printf %s "$out" | jq -c '.errors // .' 2>/dev/null | head -c 400)"
@@ -65,7 +73,7 @@ cf() {
 # ---- 1. find the zone (walk up the labels so both mezd.ir and linux.mezd.ir work)
 ZONE_ID=""; ACCOUNT_ID=""; ZONE_NAME=""; cand="$DOMAIN"
 while [ "$(printf %s "$cand" | tr -cd . | wc -c)" -ge 1 ]; do
-  if r=$(cf GET "/zones?name=$cand&per_page=1"); then
+  if r=$(cf GET "/zones?name=$(urienc "$cand")&per_page=1"); then
     ZONE_ID=$(printf %s "$r" | jq -r '.result[0].id // empty')
     if [ -n "$ZONE_ID" ]; then
       ACCOUNT_ID=$(printf %s "$r" | jq -r '.result[0].account.id // empty'); ZONE_NAME="$cand"; break
@@ -83,7 +91,7 @@ log "zone $ZONE_NAME found, hostname will be $HOST"
 # ---- 2. find or create the tunnel (remotely managed => ingress is set through the API)
 TNAME="gha-terminal-$(printf %s "$HOST" | tr . -)"
 TUNNEL_ID=""; TUNNEL_TOKEN=""
-r=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?name=$TNAME&is_deleted=false") \
+r=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?name=$(urienc "$TNAME")&is_deleted=false") \
   || die "cannot list tunnels: the token needs 'Account · Cloudflare Tunnel · Edit'"
 TUNNEL_ID=$(printf %s "$r" | jq -r '.result[0].id // empty')
 if [ -z "$TUNNEL_ID" ]; then
@@ -95,7 +103,7 @@ if [ -z "$TUNNEL_ID" ]; then
 else
   log "reusing tunnel $TNAME"
   # a crashed earlier run may still hold stale connectors; clear them so the new run takes over cleanly
-  cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/connections" >/dev/null 2>&1 || true
+  (cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/connections" >/dev/null 2>&1) || true
 fi
 if [ -z "$TUNNEL_TOKEN" ]; then
   r=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token") || die "cannot read the tunnel token"
@@ -113,7 +121,7 @@ log "ingress set: $HOST -> http://127.0.0.1:$ORIGIN_PORT"
 
 # ---- 4. DNS: proxied CNAME  host -> <tunnel-id>.cfargotunnel.com
 TARGET="$TUNNEL_ID.cfargotunnel.com"
-r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$HOST&per_page=50") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
+r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$(urienc "$HOST")&per_page=100") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
 have=""
 while IFS=$'\t' read -r rid rtype rcontent rproxied; do
   [ -n "$rid" ] || continue

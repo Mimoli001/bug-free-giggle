@@ -31,9 +31,21 @@ free)
   # 4. The state snapshot is downloaded/streamed through $RUNNER_TEMP/state-work. Put it on /mnt
   #    (the large disk) so it never competes with docker images for space on /.
   if [ -n "${RUNNER_TEMP:-}" ] && [ -d /mnt ]; then
-    $SUDO mkdir -p /mnt/state-work && $SUDO chown "$(id -u):$(id -g)" /mnt/state-work
-    rm -rf "$RUNNER_TEMP/state-work"
-    ln -sfn /mnt/state-work "$RUNNER_TEMP/state-work" && echo "[disk] scratch dir -> /mnt/state-work"
+    # Verify every step: if the target cannot be created, keep the original scratch dir. (A blind
+    # `ln -sfn` onto a still-existing real directory would nest a link inside it and silently keep
+    # using the root filesystem -- exactly the disk pressure this move exists to avoid.)
+    if $SUDO mkdir -p /mnt/state-work && $SUDO chown "$(id -u):$(id -g)" /mnt/state-work && [ -d /mnt/state-work ]; then
+      if rm -rf "$RUNNER_TEMP/state-work" 2>/dev/null \
+         && ln -s /mnt/state-work "$RUNNER_TEMP/state-work" \
+         && [ "$(readlink "$RUNNER_TEMP/state-work" 2>/dev/null || true)" = "/mnt/state-work" ]; then
+        echo "[disk] scratch dir -> /mnt/state-work"
+      else
+        echo "[disk] WARNING: could not move scratch dir to /mnt; keeping $RUNNER_TEMP/state-work" >&2
+        mkdir -p "$RUNNER_TEMP/state-work" 2>/dev/null || true
+      fi
+    else
+      echo "[disk] WARNING: /mnt/state-work unavailable; keeping $RUNNER_TEMP/state-work" >&2
+    fi
   fi
 
   echo "[disk] after:"; show

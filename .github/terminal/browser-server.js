@@ -72,8 +72,11 @@ const stripResponse = new Set([
 ]);
 const localHost = host => {
   const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' ||
-    /^127\./.test(h) || /\.localhost$/.test(h);
+  if (h === 'localhost' || h === '::1' || h.endsWith('.localhost')) return true;
+  // Canonical dotted-quad in 127.0.0.0/8 only (a bare /^127\./ would also match DNS names
+  // like 127.example.com). URL parsers already normalize shorthand forms to dotted-quad.
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return !!m && Number(m[1]) === 127 && m.slice(1).every(o => Number(o) <= 255);
 };
 const validPort = n => Number.isInteger(n) && n >= 1 && n <= 65535;
 const isText = type => /^text\/html\b|^application\/xhtml\+xml\b|^text\/css\b/i.test(String(type || ''));
@@ -159,9 +162,12 @@ function agentCommand(line, timeout = 5000) {
     const onData = chunk => {
       if (settled) return;
       buf = Buffer.concat([buf, chunk]);
-      if (buf.length > MAX_AGENT_LINE) return fail(new Error('agent response too large'));
       const nl = buf.indexOf(0x0a);
-      if (nl < 0) return;
+      if (nl < 0) {
+        if (buf.length > MAX_AGENT_LINE) return fail(new Error('agent response too large'));
+        return;
+      }
+      if (nl > MAX_AGENT_LINE) return fail(new Error('agent response too large'));
       const text = buf.subarray(0, nl).toString('utf8').replace(/\r$/, '');
       const rest = buf.subarray(nl + 1);
       if (text === 'OK' || text === 'PONG') {
@@ -197,7 +203,9 @@ function agentPing() {
 
 function connectTarget(port, secure, cb) {
   if (!validPort(port)) return cb(new Error('invalid target port'));
-  agentCommand(`CONNECT ${port} ${readTokenFile()}`).then(({ socket, rest }) => {
+  // The agent may spend up to its per-address timeout on IPv4 and again on IPv6; give the whole
+  // CONNECT more room than either attempt while PING/PORTS keep the short default.
+  agentCommand(`CONNECT ${port} ${readTokenFile()}`, 11000).then(({ socket, rest }) => {
     if (rest && rest.length) socket.unshift(rest);
     socket.setTimeout(0);
     socket.setNoDelay(true);
@@ -206,6 +214,7 @@ function connectTarget(port, secure, cb) {
       socket,
       servername: 'localhost',
       rejectUnauthorized: false,
+      timeout: 10000,
     });
     let done = false;
     const finish = err => {
@@ -348,15 +357,31 @@ function rewriteCookie(value, port, secure, secureOuter) {
   const parts = String(value).split(';');
   const out = [];
   let hadPath = false;
+  let first = true;
   for (const raw of parts) {
     const part = raw.trim();
     if (!part) continue;
     const eq = part.indexOf('=');
     const key = (eq < 0 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (first) {
+      first = false;
+      // __Host-/__Secure- cookies are only valid with their original Path/Secure semantics,
+      // which prefix-rewriting breaks; store them under the plain name instead.
+      let nm = eq < 0 ? part : part.slice(0, eq).trim();
+      const pm = /^__(?:host|secure)-(.+)$/i.exec(nm);
+      if (pm) nm = pm[1];
+      out.push(eq < 0 ? nm : nm + '=' + part.slice(eq + 1));
+      continue;
+    }
     if (key === 'domain') continue;
     // A Secure cookie from an HTTPS target cannot be sent by a page whose outer origin is HTTP.
     // Keep the app's flag when the outer page is HTTPS, otherwise drop it for this local preview.
     if (key === 'secure' && !secureOuter) continue;
+    // SameSite=None requires Secure; on an HTTP outer it would be rejected outright.
+    if (key === 'samesite' && !secureOuter && eq >= 0 && /none/i.test(part.slice(eq + 1))) {
+      out.push('SameSite=Lax');
+      continue;
+    }
     if (key === 'path') {
       hadPath = true;
       let p = eq < 0 ? '/' : part.slice(eq + 1).trim();
@@ -433,16 +458,18 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function collectResponse(up, max, cb) {
+function collectResponse(up, max, cb, res) {
   const chunks = [];
   let size = 0;
   let done = false;
+  const onResClose = () => { up.destroy(); finish(new Error('client disconnected')); };
   const finish = (err, buf) => {
     if (done) return;
     done = true;
     up.removeListener('data', onData);
     up.removeListener('end', onEnd);
     up.removeListener('error', onError);
+    if (res) res.removeListener('close', onResClose);
     cb(err, buf);
   };
   const onData = chunk => {
@@ -455,16 +482,20 @@ function collectResponse(up, max, cb) {
   up.on('data', onData);
   up.on('end', onEnd);
   up.on('error', onError);
+  if (res) res.once('close', onResClose);
 }
 
+const MAX_DECODED = 64 * 1024 * 1024;
 function decodeBody(buf, encoding) {
   const enc = String(encoding || '').toLowerCase();
   if (!enc || enc === 'identity') return buf;
-  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+  // Hard decompression cap: the compressed-size limit alone does not bound a gzip bomb.
+  const opts = { maxOutputLength: MAX_DECODED };
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf, opts);
   if (enc === 'deflate') {
-    try { return zlib.inflateSync(buf); } catch { return zlib.inflateRawSync(buf); }
+    try { return zlib.inflateSync(buf, opts); } catch { return zlib.inflateRawSync(buf, opts); }
   }
-  if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  if (enc === 'br') return zlib.brotliDecompressSync(buf, opts);
   throw new Error('unsupported encoding ' + enc);
 }
 
@@ -514,15 +545,24 @@ function handleResponse(req, res, up, info) {
     let body = raw;
     try { body = decodeBody(raw, up.headers['content-encoding']); }
     catch (e) { proxyError(res, 502, 'The local app used an unsupported compression: ' + e.message, port); return; }
-    let text = body.toString('utf8');
+    // Decode with the declared charset (legacy apps may serve windows-1252 etc.), then re-encode
+    // as UTF-8 for the rewritten body and say so in the header.
+    const ctype = String(type || '');
+    const cm = /charset=([^;]+)/i.exec(ctype);
+    let text;
+    try { text = new TextDecoder(cm ? cm[1].trim().toLowerCase() : 'utf-8').decode(body); }
+    catch { text = body.toString('utf8'); }
     if (isHtml(type)) text = rewriteHtml(text, port, secure, secureOuter);
     else text = rewriteCss(text, port, secure);
     const out = Buffer.from(text, 'utf8');
+    if (ctype) headers['content-type'] = /charset=/i.test(ctype)
+      ? ctype.replace(/charset=[^;]+/i, 'charset=utf-8')
+      : ctype + '; charset=utf-8';
     delete headers['content-encoding'];
     headers['content-length'] = out.length;
     res.writeHead(up.statusCode || 200, headers);
     res.end(out);
-  });
+  }, res);
 }
 
 function proxyRequest(req, res, port, secure, targetPath, query) {
@@ -551,7 +591,9 @@ function proxyRequest(req, res, port, secure, targetPath, query) {
         path: targetPath + (query || ''),
         headers,
         agent,
+        timeout: 120000,
       }, up => handleResponse(req, res, up, { port, secure, secureOuter }));
+      upstream.on('timeout', () => upstream.destroy(new Error('upstream timed out')));
     } catch (e) {
       try { socket.destroy(); } catch {}
       return proxyError(res, 502, 'Could not create the local request: ' + e.message, port);
@@ -626,6 +668,9 @@ function fallbackTarget(req) {
 /* ------------------------------------------------------------------ HTTP server */
 
 const server = http.createServer((req, res) => {
+  // CONNECT would need explicit tunnel handling in the HTTP client below; reject it (and TRACE)
+  // here instead of hanging a request nobody forwards.
+  if (req.method === 'CONNECT' || req.method === 'TRACE') return send(res, 405, 'method not allowed');
   const raw = req.url || '/';
   const { path: rawPath, query } = splitUrl(raw);
 
@@ -639,6 +684,7 @@ const server = http.createServer((req, res) => {
     });
   }
   if (rawPath === '/browser/api/health') {
+    // Liveness only (no session, no details): the boot probe and external monitors rely on this.
     agentPing().then(ok => json(res, 200, { ok: true, agent: ok }));
     return;
   }
@@ -648,6 +694,7 @@ const server = http.createServer((req, res) => {
     });
   }
   if (rawPath === '/browser/api/ports') {
+    if (!sessionOk(req)) return json(res, 401, { error: 'session required' });
     agentPorts().then(list => {
       const filtered = list.filter(p => validPort(p.port) && p.port !== AGENT_PORT)
         .map(p => ({
@@ -661,6 +708,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (rawPath === '/browser/api/check') {
+    if (!sessionOk(req)) return json(res, 401, { ok: false, error: 'session required' });
     const u = new URL(raw, 'http://browser.local');
     const port = parseInt(u.searchParams.get('port') || '', 10);
     const secure = u.searchParams.get('tls') === '1';

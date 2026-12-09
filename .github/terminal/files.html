@@ -233,9 +233,12 @@ button,input{font:inherit;color:inherit}
 @media (max-width:760px){
   .brand .name,.brand .divider{display:none}
   #top{gap:5px;padding-left:6px;padding-right:6px}
-  #thead .c-size,#thead .c-time{display:none}
+  #thead .c-time{display:none}
   .row{height:44px}
-  .row .c-size,.row .c-time{display:none}
+  .row .c-time{display:none}
+  /* Size stays visible on phones (it was hidden entirely before); only Modified is dropped. */
+  #thead .c-size{width:66px;flex:0 0 66px;padding-right:6px}
+  .row .c-size{width:66px;flex:0 0 66px;padding-right:6px;font-size:11.5px}
   .row .c-name{gap:7px}
   .row .c-act{width:92px;flex:0 0 92px}
   .act{opacity:1}
@@ -373,7 +376,8 @@ const store = {
 const joinPath = (a, b) => (a ? a.replace(/\/$/, '') + '/' + b : b);
 const dropPathLabel = p => 'workspaces' + (p ? '/' + p : '');
 const fmtSize = n => {
-  if (!n) return '—';
+  if (n === null || n === undefined) return '—';
+  if (!n) return '0 B';
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0, v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
@@ -450,7 +454,7 @@ async function api(path, opts = {}) {
     setConn('bad');
     throw new Error('cannot reach the file server');
   }
-  setConn('ok');
+  setConn(res.ok ? 'ok' : 'bad');
   if (!res.ok) {
     let msg = res.statusText || ('HTTP ' + res.status);
     try { const j = await res.json(); if (j && j.error) msg = j.error; } catch {}
@@ -486,7 +490,12 @@ function toast(msg, kind = '') {
 }
 
 /* ---------------------------------------------------------------- modal */
+let dialogOpen = false;
 function dialog({ title, body, input, value = '', ok = 'OK', danger = false, names = [] }) {
+  // Singleton: a second dialog request while one is open (e.g. key repeat on Delete) must not
+  // stack modals or leave orphaned key handlers behind.
+  if (dialogOpen) return Promise.resolve(null);
+  dialogOpen = true;
   return new Promise(resolve => {
     const m = $('#modal');
     m.hidden = false;
@@ -517,7 +526,7 @@ function dialog({ title, body, input, value = '', ok = 'OK', danger = false, nam
     foot.append(cancel, okb);
     box.appendChild(foot);
     m.appendChild(box);
-    const close = v => { m.hidden = true; m.innerHTML = ''; document.removeEventListener('keydown', key); resolve(v); };
+    const close = v => { dialogOpen = false; m.hidden = true; m.innerHTML = ''; document.removeEventListener('keydown', key); resolve(v); };
     const submit = () => close(input ? (field.value.trim() || null) : true);
     cancel.onclick = () => close(null);
     okb.onclick = submit;
@@ -604,7 +613,15 @@ function render() {
     const ic = el('span', 'ic'); ic.innerHTML = iconFor(e);
     c2.append(ic, el('span', 'nm', e.name));
     if (e.link) c2.appendChild(el('span', 'badge', e.external ? 'external link' : 'link'));
-    const c3 = el('div', 'c-size', e.type === 'dir' ? '—' : fmtSize(e.size));
+    const c3 = el('div', 'c-size', fmtSize(e.size));
+    if (e.size === null || e.size === undefined) {
+      c3.title = e.type === 'dir'
+        ? 'Folder size unavailable (too large to scan, unreadable, or outside the workspace)'
+        : 'Size unavailable';
+      c3.textContent = '—';
+    } else if (e.type === 'dir') {
+      c3.title = 'Total size of all files in this folder';
+    }
     const c4 = el('div', 'c-time', fmtDate(e.mtime));
     const c5 = el('div', 'c-act');
     const mk = (act, title, icon, fn, cls = '') => {
@@ -698,9 +715,12 @@ function toggleSel(name, on) {
 }
 
 /* ---------------------------------------------------------------- data */
+let loadSeq = 0;
 async function load(path, opts = {}) {
+  const seq = ++loadSeq;
   try {
     const data = await api('/api/list?path=' + enc(path));
+    if (seq !== loadSeq) return; // a newer navigation superseded this response
     state.cwd = data.path;
     state.entries = data.entries;
     state.selected.clear();
@@ -709,6 +729,7 @@ async function load(path, opts = {}) {
     crumbs();
     render();
   } catch (e) {
+    if (seq !== loadSeq) return;
     if (opts.fallback && path) { toast('Could not open the saved folder: ' + e.message, 'err'); return load('', { fallback: false }); }
     toast(e.message, 'err');
   }
@@ -736,15 +757,17 @@ async function delEntry(e) {
 }
 
 async function deletePaths(names, display) {
+  const cwd = state.cwd; // capture before awaiting: a navigation during the dialog must not retarget the delete
   const ok = await confirmDialog('Delete ' + (names.length === 1 ? 'this item?' : `${names.length} items?`),
     'This cannot be undone.', display);
   if (!ok) return;
+  if (state.cwd !== cwd) { toast('Folder changed; delete cancelled', 'err'); return; }
   try {
     const r = await api('/api/delete', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: names.map(n => joinPath(state.cwd, n)) }),
+      body: JSON.stringify({ paths: names.map(n => joinPath(cwd, n)) }),
     });
-    if (r.errors && r.errors.length) toast(r.errors[0].error, 'err');
+    if (r.errors && r.errors.length) toast(r.errors[0].error + ` (${r.deleted.length} deleted, ${r.errors.length} failed)`, 'err');
     else toast(`Deleted ${r.deleted.length} item${r.deleted.length === 1 ? '' : 's'}`, 'ok');
     await load(state.cwd);
   } catch (e) { toast(e.message, 'err'); }
@@ -766,10 +789,13 @@ async function promptRename(e) {
 
 /* ---------------------------------------------------------------- editor */
 let editorOriginal = '';
+let editorSeq = 0;
 function editor(e) { openEditorAt(joinPath(state.cwd, e.name), e.name); }
 function openEditorAt(p, name) {
+  const seq = ++editorSeq;
   api('/api/read?path=' + enc(p)).then(data => {
-    state.editor = { path: p, name };
+    if (seq !== editorSeq) return; // a newer open superseded this response
+    state.editor = { path: p, name, hash: data.hash || null };
     editorOriginal = data.content;
     $('#eName').textContent = name;
     $('#eMeta').textContent = fmtSize(data.size);
@@ -799,13 +825,15 @@ async function newFile() {
 async function saveEditor() {
   if (!state.editor) return;
   const t = $('#eText');
+  const sent = t.value; // mark exactly what was sent as saved, not whatever was typed since
   try {
-    await api('/api/write?path=' + enc(state.editor.path), {
+    const r = await api('/api/write?path=' + enc(state.editor.path), {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: t.value }),
+      body: JSON.stringify({ content: sent, baseHash: state.editor.hash || null }),
     });
-    editorOriginal = t.value;
-    $('#editor').classList.remove('dirty');
+    editorOriginal = sent;
+    if (r && r.hash) state.editor.hash = r.hash;
+    $('#editor').classList.toggle('dirty', t.value !== editorOriginal);
     toast('Saved', 'ok');
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -835,6 +863,7 @@ function showPreview() {
   if (!e) return;
   $('#pName').textContent = e.name;
   $('#pCount').textContent = list.length > 1 ? (i + 1) + ' / ' + list.length : '';
+  $('#pImg').onerror = () => toast('Could not load image: ' + e.name, 'err');
   $('#pImg').src = BASE + '/api/raw?path=' + enc(joinPath(state.cwd, e.name));
   $('#pImg').alt = e.name;
   $('#pDownload').onclick = () => dlEntry(e);
@@ -1021,12 +1050,14 @@ $('#fileInput').onchange = e => { uploadFiles([...e.target.files]); e.target.val
 $('#dirInput').onchange = e => { uploadFiles([...e.target.files]); e.target.value = ''; };
 $('#bRefresh').onclick = () => load(state.cwd);
 $('#bMkdir').onclick = async () => {
+  const cwd = state.cwd; // capture before awaiting the prompt (same guard as deletePaths)
   const name = await promptDialog('New folder', 'Name for the new folder.', '', 'Create');
   if (!name) return;
+  if (state.cwd !== cwd) { toast('Folder changed; create cancelled', 'err'); return; }
   try {
     await api('/api/mkdir', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: joinPath(state.cwd, name) }),
+      body: JSON.stringify({ path: joinPath(cwd, name) }),
     });
     toast('Folder created', 'ok');
     await load(state.cwd);
@@ -1148,7 +1179,7 @@ async function moveItems(names, from, to) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths: names.map(n => joinPath(from, n)), to }),
     });
-    if (r.errors && r.errors.length) toast(r.errors[0].error, 'err');
+    if (r.errors && r.errors.length) toast(r.errors[0].error + ` (${(r.moved || []).length} moved, ${r.errors.length} failed)`, 'err');
     else {
       const renamed = (r.moved || []).find(m => m.name !== m.from.split('/').pop());
       toast(`Moved ${r.moved.length} item${r.moved.length === 1 ? '' : 's'} to ${dropPathLabel(to)}` +

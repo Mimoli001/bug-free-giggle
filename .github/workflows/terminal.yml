@@ -109,10 +109,10 @@ jobs:
       - name: Free disk space, then pull container images in the background
         run: |
           bash .github/terminal/disk.sh free
-          (docker pull mcr.microsoft.com/devcontainers/universal:linux > /tmp/pull.log 2>&1; echo done >> /tmp/pull.log) &
+          ( if docker pull mcr.microsoft.com/devcontainers/universal:linux > /tmp/pull.log 2>&1; then echo done >> /tmp/pull.log; else echo FAILED >> /tmp/pull.log; echo done >> /tmp/pull.log; fi ) &
           desktop_image="${DESKTOP_IMAGE:-ghcr.io/selkies-project/selkies/desktop:2.2.1-ubuntu26.04}"
           if [ -n "$TTYD_PASS" ]; then
-            (docker pull "$desktop_image" > /tmp/desktop-pull.log 2>&1; echo done >> /tmp/desktop-pull.log) &
+            ( if docker pull "$desktop_image" > /tmp/desktop-pull.log 2>&1; then echo done >> /tmp/desktop-pull.log; else echo FAILED >> /tmp/desktop-pull.log; echo done >> /tmp/desktop-pull.log; fi ) &
           else
             echo done > /tmp/desktop-pull.log
           fi
@@ -122,8 +122,31 @@ jobs:
 
       - name: Boot containers, web terminal, desktop and tunnel
         run: |
-          while ! grep -qx done /tmp/pull.log; do sleep 3; done
-          while ! grep -qx done /tmp/desktop-pull.log; do sleep 3; done
+          tries=0
+          while ! grep -qx done /tmp/pull.log 2>/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 200 ]; then
+              echo "::error title=Image pull::Timed out waiting for the devcontainer image pull"
+              tail -50 /tmp/pull.log 2>/dev/null || true
+              exit 1
+            fi
+            sleep 3
+          done
+          if grep -qx FAILED /tmp/pull.log; then
+            echo "::error title=Image pull::Devcontainer image pull failed"
+            tail -50 /tmp/pull.log || true
+            exit 1
+          fi
+          tries=0
+          while ! grep -qx done /tmp/desktop-pull.log 2>/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 200 ]; then
+              echo "::warning::Timed out waiting for the desktop image pull; continuing without a pre-pulled desktop image"
+              break
+            fi
+            sleep 3
+          done
+          grep -qx FAILED /tmp/desktop-pull.log 2>/dev/null && echo "::warning::Desktop image pull failed; desktop start will report details"
           df -h / /mnt | sed 's/^/  /'
           bash .github/terminal/terminal.sh boot
 
@@ -139,7 +162,7 @@ jobs:
           opencode_url="$(cat "$RUNNER_TEMP/state-work/opencode-url" 2>/dev/null || true)"
           router_url="$(cat "$RUNNER_TEMP/state-work/router-url" 2>/dev/null || true)"
           if [ -z "$url" ]; then
-            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | head -n 1 || true)"
+            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | tail -n 1 || true)"
           fi
           if [ -z "$url" ]; then
             {
@@ -201,5 +224,5 @@ jobs:
         run: bash .github/terminal/terminal.sh final
 
       - name: Continue in a fresh run
-        if: steps.hold.outputs.chain == 'true'
+        if: always() && steps.hold.outputs.chain == 'true'
         run: gh workflow run terminal.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f clone="$CLONE"

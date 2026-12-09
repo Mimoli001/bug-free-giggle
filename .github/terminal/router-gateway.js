@@ -16,27 +16,45 @@
 const crypto = require('crypto');
 const http = require('http');
 
-const PORT = Number(process.env.ROUTER_GATEWAY_PORT || 20129);
+// Every numeric knob is validated at startup: Number("32MB") is NaN and every `x > NaN`
+// comparison is false, which would silently disable the request/response/cache memory bounds.
+function envNum(name, def, { min = 1, max = Number.MAX_SAFE_INTEGER, integer = true } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return def;
+  const v = Number(raw);
+  if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v))) {
+    console.error(`[router-gateway] invalid ${name}`);
+    process.exit(1);
+  }
+  return v;
+}
+const PORT = envNum('ROUTER_GATEWAY_PORT', 20129, { min: 1, max: 65535 });
 const UPSTREAM_HOST = process.env.ROUTER_UPSTREAM_HOST || '127.0.0.1';
-const UPSTREAM_PORT = Number(process.env.ROUTER_UPSTREAM_PORT || 20128);
-const TOKEN = String(process.env.ROUTER_TOKEN || '');
+const UPSTREAM_PORT = envNum('ROUTER_UPSTREAM_PORT', 20128, { min: 1, max: 65535 });
+const TOKEN = String(process.env.ROUTER_TOKEN || '').trim();
 const UPSTREAM_KEY = String(process.env.ROUTER_UPSTREAM_KEY || '').trim();
-const CACHE_TTL_MS = Number(process.env.ROUTER_CACHE_TTL_MS || 10 * 60 * 1000);
-const UPSTREAM_TIMEOUT_MS = Number(process.env.ROUTER_UPSTREAM_TIMEOUT_MS || 15 * 60 * 1000);
-const MAX_REQUEST_BYTES = Number(process.env.ROUTER_MAX_REQUEST_BYTES || 32 * 1024 * 1024);
-const MAX_RESPONSE_BYTES = Number(process.env.ROUTER_MAX_RESPONSE_BYTES || 128 * 1024 * 1024);
-const MAX_CACHE_BYTES = Number(process.env.ROUTER_MAX_CACHE_BYTES || 256 * 1024 * 1024);
-const MAX_CACHE_ENTRIES = Number(process.env.ROUTER_MAX_CACHE_ENTRIES || 32);
-const MAX_CLIENT_BUFFER_BYTES = Number(process.env.ROUTER_MAX_CLIENT_BUFFER_BYTES || 1024 * 1024);
+const CACHE_TTL_MS = envNum('ROUTER_CACHE_TTL_MS', 10 * 60 * 1000, { min: 0, max: 24 * 3600 * 1000 });
+const UPSTREAM_TIMEOUT_MS = envNum('ROUTER_UPSTREAM_TIMEOUT_MS', 15 * 60 * 1000, { max: 3600 * 1000 });
+const MAX_REQUEST_BYTES = envNum('ROUTER_MAX_REQUEST_BYTES', 32 * 1024 * 1024);
+const MAX_RESPONSE_BYTES = envNum('ROUTER_MAX_RESPONSE_BYTES', 128 * 1024 * 1024);
+const MAX_CACHE_BYTES = envNum('ROUTER_MAX_CACHE_BYTES', 256 * 1024 * 1024);
+const MAX_CACHE_ENTRIES = envNum('ROUTER_MAX_CACHE_ENTRIES', 32);
+const MAX_CLIENT_BUFFER_BYTES = envNum('ROUTER_MAX_CLIENT_BUFFER_BYTES', 1024 * 1024);
+const MAX_UPSTREAMS = envNum('ROUTER_MAX_UPSTREAMS', 64, { max: 10000 });
+const MAX_SUBSCRIBERS = envNum('ROUTER_MAX_SUBSCRIBERS', 8, { max: 1000 });
+const MAX_INFLIGHT_BODY_BYTES = MAX_REQUEST_BYTES * 4;
+const WRITE_IDLE_MS = 30 * 1000;
 
-if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535 || !TOKEN) {
-  console.error('[router-gateway] a valid port and ROUTER_TOKEN are required');
+if (!TOKEN) {
+  console.error('[router-gateway] ROUTER_TOKEN is required');
   process.exit(1);
 }
 
 const expectedToken = crypto.createHash('sha256').update(TOKEN).digest();
 const entries = new Map(); // key -> pending or completed entry; bounded by MAX_CACHE_ENTRIES
 let retainedBytes = 0;     // all response chunks, including pending/disconnected entries
+let activeUpstreams = 0;   // tracked + untracked upstream requests currently in flight
+let inflightBodyBytes = 0; // request-body bytes buffered right now, across all uploads
 
 const hopByHop = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
@@ -56,14 +74,18 @@ const skipRequestHeaders = new Set([
   // upstream. Origin is dropped for the same reason (its non-loopback hostname disables
   // 9router's local-peer bypass) and to keep cache keys free of per-caller noise.
   'origin',
-  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-proto', 'x-forwarded-server',
-  'x-real-ip',
+  'forwarded', 'via', 'cf-connecting-ip', 'true-client-ip', 'x-original-url', 'x-rewrite-url',
   // Request IDs must not disable replay/coalescing or get replayed from another caller's response.
   'baggage', 'b3', 'cdn-loop', 'cf-ray', 'cf-request-id', 'traceparent', 'tracestate',
   'x-amzn-trace-id', 'x-correlation-id', 'x-request-id', 'x-vercel-id',
 ]);
+const skipRequestPrefixes = ['x-forwarded-', 'x-real-', 'x-b3-', 'x-envoy-'];
 function skipRequestHeader(name) {
-  return skipRequestHeaders.has(name) || name.startsWith('x-b3-') || name.startsWith('x-envoy-');
+  return skipRequestHeaders.has(name) || skipRequestPrefixes.some(prefix => name.startsWith(prefix));
+}
+function connectionTokens(headers) {
+  return new Set(String(headers.connection || '').split(',')
+    .map(s => s.trim().toLowerCase()).filter(Boolean));
 }
 
 // Every end-to-end header forwarded to 9router is also part of the cache key. This includes
@@ -71,9 +93,10 @@ function skipRequestHeader(name) {
 // with different semantics merely because the URL and JSON body happen to match.
 function forwardedHeaders(req) {
   const headers = {};
+  const connTokens = connectionTokens(req.headers);
   for (const name of Object.keys(req.headers).sort()) {
     const value = req.headers[name];
-    if (!skipRequestHeader(name) && value !== undefined) headers[name] = value;
+    if (!connTokens.has(name) && !skipRequestHeader(name) && value !== undefined) headers[name] = value;
   }
   return headers;
 }
@@ -105,25 +128,49 @@ function readBody(req) {
     const chunks = [];
     let size = 0;
     let settled = false;
+    let counted = 0;
+    let idleTimer = null;
+    const release = () => {
+      if (counted) inflightBodyBytes = Math.max(0, inflightBodyBytes - counted);
+      counted = 0;
+    };
     const fail = error => {
       if (settled) return;
       settled = true;
+      clearTimeout(idleTimer);
       chunks.length = 0;
       size = 0;
+      release();
       reject(error);
     };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        fail(Object.assign(new Error('request body idle timeout'), { status: 408 }));
+      }, WRITE_IDLE_MS);
+    };
+    armIdle();
     req.on('data', chunk => {
       if (settled) return; // drain an oversized/aborted upload without retaining another byte
+      if (inflightBodyBytes + chunk.length > MAX_INFLIGHT_BODY_BYTES) {
+        fail(Object.assign(new Error('gateway busy: too many concurrent uploads'), { status: 503 }));
+        return;
+      }
       if (size + chunk.length > MAX_REQUEST_BYTES) {
         fail(Object.assign(new Error('request body is too large'), { status: 413 }));
         return;
       }
       chunks.push(chunk);
       size += chunk.length;
+      inflightBodyBytes += chunk.length;
+      counted += chunk.length;
+      armIdle();
     });
     req.on('end', () => {
       if (settled) return;
       settled = true;
+      clearTimeout(idleTimer);
+      release();
       resolve(Buffer.concat(chunks, size));
     });
     req.on('aborted', () => fail(Object.assign(new Error('client stopped during upload'), { status: 400 })));
@@ -162,9 +209,13 @@ function upstreamHeaders(req, body) {
 
 function publicHeaders(entry, cacheState, replay) {
   const headers = {};
+  const connTokens = connectionTokens(entry.headers || {});
   for (const [name, value] of Object.entries(entry.headers || {})) {
     const lower = name.toLowerCase();
-    if (!hopByHop.has(lower) && !['age', 'cache-control', 'content-length', 'x-router-cache'].includes(lower)) {
+    // Set-Cookie belongs to the caller that triggered the upstream call; never clone it to
+    // JOIN/HIT callers who happen to share the cache key (their Cookie header is not in the key).
+    if (lower === 'set-cookie' && (cacheState === 'JOIN' || cacheState === 'HIT')) continue;
+    if (!hopByHop.has(lower) && !connTokens.has(lower) && !['age', 'cache-control', 'content-length', 'x-router-cache'].includes(lower)) {
       headers[name] = value;
     }
   }
@@ -186,9 +237,10 @@ function hasPendingHistory(entry) {
 }
 
 function releaseEntryBuffer(entry) {
-  // JOIN histories are shallow copies with independent offsets. Keeping the original buffer until
-  // every one finishes is both simpler and exact: no shared chunk can disappear from the accounting.
-  if (hasPendingHistory(entry)) {
+  // JOIN histories and HIT replays are shallow copies with independent offsets. Keeping the
+  // original buffer until every one finishes is both simpler and exact: no shared chunk can
+  // disappear from the accounting while a slow caller still holds it.
+  if (hasPendingHistory(entry) || entry.refs > 0) {
     entry.releasePending = true;
     return;
   }
@@ -210,6 +262,13 @@ function removeEntry(key, entry) {
 
 function pruneCache() {
   const now = Date.now();
+  // Backstop: a pending entry whose upstream never started/finished (e.g. a synchronous throw
+  // slipped past runUpstream) must not hold a cache slot forever.
+  for (const entry of [...entries.values()]) {
+    if (!entry.done && entry.createdAt && now - entry.createdAt > UPSTREAM_TIMEOUT_MS + 60000) {
+      failEntry(entry, new Error('pending upstream request expired'));
+    }
+  }
   for (const [key, entry] of entries) {
     if (entry.completedAt && entry.expiresAt <= now) removeEntry(key, entry);
   }
@@ -227,9 +286,13 @@ function writeChunk(res, chunk) {
   return new Promise(resolve => {
     if (res.destroyed) { resolve(); return; }
     let settled = false;
+    // A caller that stops reading must not pin its socket (and, for JOIN, pause the shared
+    // upstream) indefinitely: destroy just this response after WRITE_IDLE_MS without a flush.
+    const timer = setTimeout(() => { try { res.destroy(); } catch {} done(); }, WRITE_IDLE_MS);
     const done = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       res.off('close', done);
       resolve();
     };
@@ -257,7 +320,7 @@ async function pumpSubscriber(sub) {
   if (sub.writing) return;
   sub.writing = true;
   try {
-    while (!sub.closed) {
+    while (!sub.closed && !sub.res.destroyed) {
       let chunk, fromHistory = false;
       if (sub.history && sub.historyIndex < sub.history.length) {
         // Feed JOIN history one chunk at a time. Never bulk-queue it: a slow client may join after
@@ -272,7 +335,7 @@ async function pumpSubscriber(sub) {
       updateUpstreamFlow(sub.entry);
       await writeChunk(sub.res, chunk);
       sub.blocked = false;
-      if (sub.closed) break;
+      if (sub.closed || sub.res.destroyed) break;
       if (fromHistory) {
         sub.history[sub.historyIndex] = null;
         sub.historyIndex += 1;
@@ -333,6 +396,7 @@ function startSubscriber(sub) {
     // The socket died after our last close check but before its close event ran. Closing this
     // subscriber must never take the whole gateway down (that turned /v1/ into a hard 502).
     closeSubscriber(sub);
+    try { sub.res.destroy(); } catch {}
   }
 }
 
@@ -345,6 +409,7 @@ function endSubscriber(sub) {
 function finishEntry(entry, cacheable) {
   if (entry.done) return;
   entry.done = true;
+  activeUpstreams = Math.max(0, activeUpstreams - 1);
   entry.source = null;
   const cacheIt = cacheable && entry.store && entry.status >= 200 && entry.status < 300;
   if (cacheIt) {
@@ -365,6 +430,7 @@ function finishEntry(entry, cacheable) {
 function failEntry(entry, error) {
   if (entry.done) return;
   entry.done = true;
+  activeUpstreams = Math.max(0, activeUpstreams - 1);
   entry.source = null;
   removeEntry(entry.key, entry);
   entry.store = false;
@@ -378,7 +444,10 @@ function failEntry(entry, error) {
 }
 
 function runUpstream(entry, req, body) {
-  const upstream = http.request({
+  activeUpstreams++;
+  let upstream;
+  try {
+  upstream = http.request({
     hostname: UPSTREAM_HOST,
     port: UPSTREAM_PORT,
     path: entry.url,
@@ -416,6 +485,11 @@ function runUpstream(entry, req, body) {
   upstream.on('error', error => failEntry(entry, error));
   // Deliberately independent of req/res close events: a disconnected caller must not cancel 9router.
   upstream.end(body);
+  } catch (error) {
+    // Synchronous setup failures (e.g. a bad configured port) must fail the entry, not strand it
+    // as a pending zombie that later identical requests would JOIN forever.
+    failEntry(entry, error);
+  }
 }
 
 function makeEntry(req, body, key, store) {
@@ -431,6 +505,8 @@ function makeEntry(req, body, key, store) {
     done: false,
     completedAt: 0,
     expiresAt: 0,
+    createdAt: Date.now(),
+    refs: 0,
     source: null,
     releasePending: false,
     subscribers: new Set(),
@@ -453,7 +529,7 @@ function attach(entry, res, cacheState) {
 }
 
 async function replay(res, status, headers, chunks) {
-  try { res.writeHead(status, headers); } catch { return; }
+  try { res.writeHead(status, headers); } catch { try { res.destroy(); } catch {} return; }
   for (const chunk of chunks) {
     if (res.destroyed) return;
     await writeChunk(res, chunk);
@@ -463,7 +539,9 @@ async function replay(res, status, headers, chunks) {
 
 async function handle(req, res) {
   if (req.method === 'GET' && req.url === '/healthz') {
-    const body = Buffer.from(JSON.stringify({ ok: true, entries: entries.size, retainedBytes }));
+    // Cache occupancy is operational detail: only authenticated callers get it.
+    const payload = authorized(req) ? { ok: true, entries: entries.size, retainedBytes } : { ok: true };
+    const body = Buffer.from(JSON.stringify(payload));
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': body.length,
@@ -473,6 +551,11 @@ async function handle(req, res) {
     return;
   }
 
+  const rawPath = String(req.url || '').split('?')[0];
+  if (/%2e|%5c/i.test(rawPath) || rawPath.includes('\\')) {
+    sendJson(res, 400, 'invalid path', 'invalid_request');
+    return;
+  }
   let pathname;
   try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname; }
   catch { sendJson(res, 400, 'invalid URL', 'invalid_request'); return; }
@@ -505,11 +588,18 @@ async function handle(req, res) {
     const key = requestKey(req, body);
     let existing = entries.get(key);
     if (existing && existing.completedAt && existing.expiresAt > Date.now()) {
-      // Keep local references: a prune while a slow replay awaits drain must not truncate it.
+      // Refcount the replay: eviction must defer buffer release until this caller finishes.
+      // replay() holds a local array reference, so rebinding entry.chunks on evict would free
+      // the accounting while the Buffers stay alive inside this response.
       const chunks = existing.chunks;
       const status = existing.status;
       const headers = publicHeaders(existing, 'HIT', true);
-      await replay(res, status, headers, chunks);
+      existing.refs++;
+      try { await replay(res, status, headers, chunks); }
+      finally {
+        existing.refs = Math.max(0, existing.refs - 1);
+        if (existing.releasePending) releaseEntryBuffer(existing);
+      }
       return;
     }
     if (existing && existing.completedAt) {
@@ -523,10 +613,18 @@ async function handle(req, res) {
       return;
     }
     if (existing) {
+      if (existing.subscribers.size >= MAX_SUBSCRIBERS) {
+        sendJson(res, 429, 'too many subscribers for this request', 'rate_limited');
+        return;
+      }
       if (!res.destroyed) attach(existing, res, 'JOIN');
       return;
     }
 
+    if (activeUpstreams >= MAX_UPSTREAMS) {
+      sendJson(res, 503, 'gateway busy', 'gateway_busy', { 'Retry-After': '2' });
+      return;
+    }
     pruneCache();
     const tracked = entries.size < MAX_CACHE_ENTRIES;
     const entry = makeEntry(req, body, tracked ? key : '', tracked);
@@ -537,6 +635,10 @@ async function handle(req, res) {
   }
 
   // Non-POST endpoints such as /v1/models retain their normal streaming behaviour but are not cached.
+  if (activeUpstreams >= MAX_UPSTREAMS) {
+    sendJson(res, 503, 'gateway busy', 'gateway_busy', { 'Retry-After': '2' });
+    return;
+  }
   const entry = makeEntry(req, body, '', false);
   if (!res.destroyed) attach(entry, res, 'BYPASS');
   runUpstream(entry, req, body);

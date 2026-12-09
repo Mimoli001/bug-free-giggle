@@ -20,12 +20,15 @@
 
   function isLocalHost(host) {
     host = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' ||
-      host === '0.0.0.0' || /^127\./.test(host) || /\.localhost$/.test(host);
+    if (host === 'localhost' || host === '::1' || host.slice(-10) === '.localhost') return true;
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    return !!m && Number(m[1]) === 127 && m.slice(1).every(function (o) { return Number(o) <= 255; });
   }
 
   function parse(raw) {
-    try { return new URL(String(raw), location.href); } catch (e) { return null; }
+    // Resolve against the document base (a <base href> in the app must be honoured), not the
+    // current page URL: the server rewrites <base> to the prefixed path, so both agree after it.
+    try { return new URL(String(raw), document.baseURI || location.href); } catch (e) { return null; }
   }
 
   function routeFor(port, secure) {
@@ -177,7 +180,8 @@
   if (rawSetAttribute) {
     Element.prototype.setAttribute = function (name, value) {
       var key = String(name).toLowerCase();
-      if (URL_ATTRS[key] || key === 'srcset' || key === 'data') {
+      // `data` is a URL attribute only on <object>; on other/custom elements it is opaque data.
+      if (URL_ATTRS[key] || key === 'srcset' || (key === 'data' && this.tagName === 'OBJECT')) {
         try { value = mapAttr(key, value); } catch (e) {}
       }
       return rawSetAttribute.call(this, name, value);
@@ -288,17 +292,40 @@
     return nativeReplace.call(this, state, title, url);
   };
 
+  // Programmatic navigations: map absolute loopback URLs through the proxy where the engine
+  // allows overriding (Location members are legacy-unforgeable in some browsers; the try/catch
+  // keeps the native behaviour intact there). The href setter is intentionally left alone.
+  try {
+    var nativeAssign = location.assign && location.assign.bind(location);
+    var nativeLocationReplace = location.replace && location.replace.bind(location);
+    if (nativeAssign) location.assign = function (url) { return nativeAssign(mapUrl(url)); };
+    if (nativeLocationReplace) location.replace = function (url) { return nativeLocationReplace(mapUrl(url)); };
+  } catch (e) {}
+
   /* ---------------------------------------------------------------- cookies */
   function scopeCookie(value) {
     var parts = String(value).split(';');
     var out = [];
     var hadPath = false;
+    var first = true;
     for (var i = 0; i < parts.length; i++) {
       var part = parts[i].trim();
       if (!part) continue;
       var eq = part.indexOf('=');
       var key = (eq < 0 ? part : part.slice(0, eq)).trim().toLowerCase();
+      if (first) {
+        first = false;
+        var nm = eq < 0 ? part : part.slice(0, eq).trim();
+        var pm = /^__(?:host|secure)-(.+)$/i.exec(nm);
+        if (pm) nm = pm[1];
+        out.push(eq < 0 ? nm : nm + '=' + part.slice(eq + 1));
+        continue;
+      }
       if (key === 'domain') continue;
+      if (key === 'samesite' && /none/i.test(part) && location.protocol !== 'https:') {
+        out.push('SameSite=Lax');
+        continue;
+      }
       if (key === 'path') {
         hadPath = true;
         var p = eq < 0 ? '/' : part.slice(eq + 1).trim();
@@ -342,6 +369,8 @@
 
   /* ---------------------------------------------------------------- clicks and forms */
   document.addEventListener('click', function (ev) {
+    // Leave modified/middle clicks to the browser (new tab/window semantics stay intact).
+    if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     var el = ev.target;
     while (el && el.nodeType === 1 && (el.tagName || '').toLowerCase() !== 'a') el = el.parentNode;
     if (!el || el.nodeType !== 1) return;

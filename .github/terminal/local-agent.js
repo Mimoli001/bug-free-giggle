@@ -35,6 +35,7 @@ const EXCLUDE_PROCESSES = new Set(String(env.LOCAL_AGENT_EXCLUDE_PROCESSES ||
   .split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
 const MAX_LINE = 512;
 const MAX_CLIENTS = 512;
+const MAX_PREAUTH = 32;
 const CONNECT_TIMEOUT = 5000;
 const IDLE_TIMEOUT = 10 * 60 * 1000;
 
@@ -120,9 +121,13 @@ function parseProcNet(file, v6) {
   return out;
 }
 
+let portsWaiters = null;
 function listPorts(cb) {
   const now = Date.now();
   if (now - portsCache.at < 1500) return cb(null, portsCache.value);
+  // Share one in-flight scan between concurrent callers instead of spawning `ss` per request.
+  if (portsWaiters) { portsWaiters.push(cb); return; }
+  portsWaiters = [cb];
   execFile('ss', ['-ltnp'], { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
     let list;
     if (!err) {
@@ -145,7 +150,8 @@ function listPorts(cb) {
       return !name || !EXCLUDE_PROCESSES.has(name);
     });
     portsCache = { at: now, value: list };
-    cb(null, list);
+    const cbs = portsWaiters; portsWaiters = null;
+    for (const w of cbs) w(null, list);
   });
 }
 
@@ -184,6 +190,7 @@ function connectLoopback(port, cb) {
 }
 
 function bridge(client, target, rest) {
+  client.__bridged = true;
   client.setTimeout(0);
   target.setTimeout(0);
   target.setNoDelay(true);
@@ -204,12 +211,20 @@ function bridge(client, target, rest) {
 /* ---------------------------------------------------------------- server */
 
 let clients = 0;
+let preauth = 0;
 const server = net.createServer(client => {
-  if (clients >= MAX_CLIENTS) { client.destroy(); return; }
+  if (preauth >= MAX_PREAUTH || clients >= MAX_CLIENTS) { client.destroy(); return; }
   clients++;
-  client.on('close', () => { clients--; });
+  preauth++;
+  let authed = false;
+  const releasePreauth = () => {
+    if (!authed) { authed = true; preauth = Math.max(0, preauth - 1); }
+  };
+  // A reset peer must never crash the agent via an unhandled socket 'error' event.
+  client.on('error', () => { try { client.destroy(); } catch {} });
+  client.on('close', () => { clients--; releasePreauth(); });
   client.setNoDelay(true);
-  client.setTimeout(IDLE_TIMEOUT);
+  client.setTimeout(IDLE_TIMEOUT, () => { if (!client.__bridged) client.destroy(); });
 
   let buf = Buffer.alloc(0);
   let handled = false;
@@ -224,9 +239,12 @@ const server = net.createServer(client => {
   const onData = chunk => {
     if (handled) return;
     buf = Buffer.concat([buf, chunk]);
-    if (buf.length > MAX_LINE) return fail('line too long');
     const newline = buf.indexOf(0x0a);
-    if (newline < 0) return;
+    if (newline < 0) {
+      if (buf.length > MAX_LINE) return fail('line too long');
+      return;
+    }
+    if (newline > MAX_LINE) return fail('line too long');
     handled = true;
     clearTimeout(timer);
     client.pause();
@@ -238,11 +256,13 @@ const server = net.createServer(client => {
 
     if (parts[0] === 'PING') {
       if (!safeEqual(parts[1])) return fail('auth');
+      releasePreauth();
       sendLine(client, 'PONG');
       return client.end();
     }
     if (parts[0] === 'PORTS') {
       if (!safeEqual(parts[1])) return fail('auth');
+      releasePreauth();
       return listPorts((err, list) => {
         if (err) return fail('ports');
         sendLine(client, 'PORTS ' + JSON.stringify(list));
@@ -251,6 +271,7 @@ const server = net.createServer(client => {
     }
     if (parts[0] === 'CONNECT') {
       if (!safeEqual(parts[2])) return fail('auth');
+      releasePreauth();
       const port = parsePort(parts[1] || '');
       if (!port) return fail('bad port');
       if (port === PORT) return fail('recursive');

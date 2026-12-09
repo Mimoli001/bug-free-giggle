@@ -282,7 +282,7 @@ restore() {
     app=$(cat "$STATE/$sess.app" 2>/dev/null || true)
     sid=$(cat "$STATE/$sess.session" 2>/dev/null || true)
     busy=$(cat "$STATE/$sess.busy" 2>/dev/null || true)
-    case "$sid" in ses_[A-Za-z0-9_-]*) ;; *) sid="";; esac
+    case "$sid" in ses_[A-Za-z0-9_-][A-Za-z0-9_-]*) ;; *) sid="";; esac
     case "$app" in
       opencode)
         if command -v opencode >/dev/null 2>&1; then
