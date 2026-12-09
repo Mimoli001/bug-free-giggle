@@ -475,7 +475,7 @@ boot() {
     rm -f "$HOME/.9router/launcher.pid"
     # Supervised loop: a one-shot nohup left a dead 9router (and a dead public /v1/) until the next
     # runner whenever the process exited mid-session. Restart in place after 2s; config is on disk.
-    nohup bash -c "while :; do 9router --no-browser --skip-update --port 20128 >>/tmp/9router.log 2>&1; echo '[terminal] 9router exited; restarting in 2s' >>/tmp/9router.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
+    nohup bash -c "while :; do 9router --no-browser --skip-update --port 20128 >>/tmp/9router.log 2>&1; echo \"[terminal] 9router exited; restarting in 2s\" >>/tmp/9router.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
   '
   local router_up=0
   for _ in $(seq 1 30); do
