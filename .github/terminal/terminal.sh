@@ -455,9 +455,12 @@ boot() {
     # ("gateway-public") in 9router's own database -- the DB file is bind-mounted on the host,
     # and a key inserted while 9router runs is honoured immediately -- and let the gateway
     # present it upstream after authenticating callers with TTYD_PASS. The key is never logged.
+    # The DB files belong to the container user (uid 1000, see restore chown), so the helper must
+    # run via $SUDO like every other host-side STATE_DIR database access (sqlite_backup); as the
+    # runner user it would silently fail to write and the gateway would start keyless.
     local router_upstream_key=""
     if [ -f "$STATE_DIR/persist/9router/db/data.sqlite" ]; then
-      router_upstream_key=$(python3 "$here/router-upstream-key.py" \
+      router_upstream_key=$($SUDO python3 "$here/router-upstream-key.py" \
         "$STATE_DIR/persist/9router/db/data.sqlite" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)
       case "$router_upstream_key" in sk-????????????????????????????????) ;; *) router_upstream_key="";; esac
     fi
