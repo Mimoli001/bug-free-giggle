@@ -663,10 +663,19 @@ function syncHiddenGeometry() {
 // Explicit size sync to ttyd: term.onResize only fires on change while the socket is open, so
 // a terminal shown after its geometry was settled while hidden (boot restore, frozen resume,
 // fit racing the handshake) would otherwise keep the pane app at its stale size.
+// DEDUPED against the last size actually sent on this connection (the AuthToken handshake
+// records the baseline): outside a real dimension change NO frame is emitted. An earlier
+// version sent on every fit/show/handshake, and the storm of redundant RESIZE frames killed
+// the `docker exec -it` attach process behind ttyd ([server exited] + reconnect loop).
 function sendSize(t) {
   const ws = t && t.ws;
   if (!ws || ws.readyState !== 1 || frozen) return;
-  try { ws.send(enc.encode("1" + JSON.stringify({ columns: t.term.cols, rows: t.term.rows }))); } catch (e) {}
+  if (t.sentCols === t.term.cols && t.sentRows === t.term.rows) return;
+  const cols = t.term.cols, rows = t.term.rows;
+  try {
+    ws.send(enc.encode("1" + JSON.stringify({ columns: cols, rows })));
+    t.sentCols = cols; t.sentRows = rows;
+  } catch (e) { t.sentCols = null; t.sentRows = null; }
 }
 function sendShownSizes() {
   if (paneA) sendSize(terms.get(paneA));
@@ -757,7 +766,9 @@ function openWS(t, token) {
     ws.send(enc.encode(JSON.stringify({
       AuthToken: token, columns: t.term.cols, rows: t.term.rows,
     })));
-    sendSize(t); // no-op duplicate if unchanged; covers a fit that raced the handshake
+    // Baseline for sendSize dedupe: handshake already carried these dims, so no RESIZE frame
+    // is sent until the geometry actually changes after connect.
+    t.sentCols = t.term.cols; t.sentRows = t.term.rows;
   };
   ws.onmessage = ev => {
     if (t.ws !== ws) return;
@@ -1176,12 +1187,7 @@ function wireTerm(t) {
     for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i) & 255;
     sendBytes(t, b);
   });
-  term.onResize(({ cols, rows }) => {
-    const ws = t.ws;
-    if (ws && ws.readyState === 1) {
-      ws.send(enc.encode("1" + JSON.stringify({ columns: cols, rows })));
-    }
-  });
+  term.onResize(() => sendSize(t)); // deduped: same-size resize() calls emit no frame
   term.attachCustomKeyEventHandler(ev => {
     if (ev.type !== "keydown") return true;
     const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;

@@ -78,29 +78,54 @@ def load_list(sess):
         raw = raw.get("data") or []
     return raw if isinstance(raw, list) else None
 
+def _norm(p):
+    if not isinstance(p, str) or not p:
+        return None
+    try:
+        p = os.path.realpath(p)
+    except Exception:
+        pass
+    return p.rstrip("/") or "/"
+
 def candidates(sess, cwd):
     raw = load_list(sess)
     if raw is None:
         return []
     valid = [s for s in raw if isinstance(s, dict) and s.get("id")]
-    exact = [s for s in valid if s.get("directory") == cwd]
+    ncwd = _norm(cwd)
+    exact = [s for s in valid if _norm(s.get("directory")) == ncwd]
     return exact or valid
 
 assigned, chosen = set(), {}
+busy_chosen = {}
+
+def _prev_sid(sess):
+    try:
+        with open(os.path.join(state, sess + ".session"), encoding="utf-8") as fh:
+            return fh.read().strip() or None
+    except Exception:
+        return None
 
 def pick(sess, cwd, only_active):
     pool = [s for s in candidates(sess, cwd)
             if s["id"] not in assigned and (not only_active or s["id"] in active)]
     if only_active:
-        # A BUSY assignment drives the continuation prompt: require an exact directory match
-        # when the session records one, so a worktree/subdir mismatch cannot prompt the
-        # wrong session. (Idle assignment below may still fall back to the project's list.)
-        pool = [s for s in pool if s.get("directory") in (None, cwd)]
+        # A BUSY assignment drives the continuation prompt. Accept a candidate when its
+        # (normalized) directory matches the pane cwd, when it records no directory, or when
+        # it is the very session this pane had recorded before (sid continuity beats a
+        # directory guess). A plain directory mismatch with a different session id is the
+        # only rejection. (Idle assignment may still fall back to the project's list.)
+        ncwd = _norm(cwd)
+        prev = _prev_sid(sess)
+        pool = [s for s in pool
+                if _norm(s.get("directory")) in (None, ncwd) or s["id"] == prev]
     if not pool:
         return
     best = max(pool, key=lambda s: s.get("updated") or 0)
     chosen[sess] = best
     assigned.add(best["id"])
+    if only_active:
+        busy_chosen[sess] = best["id"]
 
 for sess, cwd in panes:
     pick(sess, cwd, True)
@@ -130,7 +155,7 @@ for sess, _cwd in panes:
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(sid + "\n")
     os.replace(tmp, os.path.join(state, sess + ".session"))
-    if sid in active:
+    if busy_chosen.get(sess) == sid:
         with open(os.path.join(state, sess + ".busy"), "w", encoding="utf-8") as fh:
             fh.write("1\n")
 PY
@@ -194,11 +219,12 @@ snapshot() {
         if [ "$active_done" = 0 ]; then
           active_done=1
           (cd "$cwd" && timeout 5 opencode api get /api/session/active >"$active_file" 2>/dev/null) || true
+          [ ! -s "$active_file" ] && (cd "$cwd" && timeout 5 opencode api get /api/session/active >"$active_file" 2>/dev/null) || true
         fi
       fi
     else
       # Do not let an old marker restart OpenCode after the user has exited it.
-      rm -f "$STATE/$sess.app" "$STATE/$sess.session" "$STATE/$sess.busy"
+      rm -f "$STATE/$sess.app" "$STATE/$sess.session" "$STATE/$sess.busy" "$STATE/$sess.pending"
     fi
     printf '[terminal] snapshot: %s cwd=%s app=%s\n' "$sess" "$cwd" "$command"
   done
@@ -240,7 +266,14 @@ continue_after_restore() {
   # Fail closed on the fetch itself: previously ANY failure (timeout/API down) fell through to
   # the history guard and could prompt into a possibly-busy session. Only a successfully
   # fetched active-set that does NOT contain this session may proceed.
-  if ! (cd "$cwd" && timeout 10 opencode api get /api/session/active >"$tmp.active" 2>/dev/null); then
+  # Retry the fetch a few times first: during boot the API can be briefly slow, and a single
+  # transient failure here previously (fail-closed) silently dropped a genuine continuation.
+  local active_try active_ok=0
+  for active_try in 1 2 3; do
+    if (cd "$cwd" && timeout 10 opencode api get /api/session/active >"$tmp.active" 2>/dev/null); then active_ok=1; break; fi
+    sleep 3
+  done
+  if [ "$active_ok" = 0 ]; then
     printf '[terminal] continue-check: could not query active sessions; not continuing (fail-closed)\n'
     return 0
   fi
