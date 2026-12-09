@@ -38,8 +38,11 @@
 # Because 9router >= 0.5.128 treats X-Forwarded-For requests as remote and demands its own API
 # key, the gateway strips forwarding headers upstream and boot provisions a dedicated
 # "gateway-public" key in 9router's database for it to present (never printed, never committed).
-# Terminal restore is state-based: each slot keeps its cwd; slots actually running opencode reopen
-# an idle TUI there, and other slots reopen a shell. Prompts/running requests are never replayed.
+# Terminal restore is state-based: each slot keeps its cwd and, for opencode slots, the same
+# session id. A session that was actively running at snapshot time gets one guarded continuation
+# prompt on boot only if its last step never finished; idle/stopped slots reopen idle, others get
+# a shell. Snapshot ordering is chronological by epoch prefix (legacy stamps have variable-width
+# pid suffixes) and the release asset list is fully paginated, so the newest snapshot always wins.
 # /desktop is a token-protected Selkies LXQt session (WebSocket transport). Its home and /workspaces
 # persist, while microphone/webcam/sharing and private-network access are disabled by default.
 name: terminal

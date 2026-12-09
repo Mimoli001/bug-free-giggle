@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Snapshot and recreate the terminal slots inside the dev container.
-# Only observable process state is restored: cwd and whether OpenCode owns the pane.
+# Restored state per slot: cwd, whether OpenCode owns the pane, which OpenCode session it had,
+# and whether that session was ACTIVELY RUNNING at snapshot time. On restore the same session is
+# reopened in the same cwd; a busy slot whose last assistant step never finished gets exactly one
+# continuation prompt (guarded at send time), while idle/stopped slots stay idle.
 set -euo pipefail
 
 STATE="${TERMINAL_TMUX_STATE:-/persist/tmux}"
@@ -32,16 +35,102 @@ configure() {
   "$TMUX_CMD" set-option -g escape-time 10
 }
 
+# Assign each captured opencode pane a session from its own project's session list.
+# Two passes: actively-running sessions first (those are the busy panes), then the most recently
+# updated remaining session per pane. A pane<->session mapping is not exposed by tmux/opencode,
+# so within one cwd this is best-effort by recency; a wrong guess still reopens a real session of
+# that project, and the continuation prompt is re-guarded against that session's actual history.
+assign_captured_sessions() {
+  local capdir="$1" panes_file="$2" active_file="$3"
+  command -v python3 >/dev/null 2>&1 || return 0
+  [ -s "$panes_file" ] || return 0
+  python3 - "$capdir" "$panes_file" "$active_file" "$STATE" <<'PY' || true
+import json, os, sys
+
+capdir, panes_file, active_file, state = sys.argv[1:5]
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+active_raw = load(active_file, {})
+active_data = active_raw.get("data") if isinstance(active_raw, dict) else active_raw
+active = set(active_data.keys()) if isinstance(active_data, dict) else set()
+
+panes = []
+with open(panes_file, encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if "\t" in line:
+            sess, cwd = line.split("\t", 1)
+            panes.append((sess, cwd))
+
+def candidates(sess, cwd):
+    raw = load(os.path.join(capdir, sess + ".json"), [])
+    if isinstance(raw, dict):
+        raw = raw.get("data") or []
+    if not isinstance(raw, list):
+        return []
+    valid = [s for s in raw if isinstance(s, dict) and s.get("id")]
+    exact = [s for s in valid if s.get("directory") == cwd]
+    return exact or valid
+
+assigned, chosen = set(), {}
+
+def pick(sess, cwd, only_active):
+    pool = [s for s in candidates(sess, cwd)
+            if s["id"] not in assigned and (not only_active or s["id"] in active)]
+    if not pool:
+        return
+    best = max(pool, key=lambda s: s.get("updated") or 0)
+    chosen[sess] = best
+    assigned.add(best["id"])
+
+for sess, cwd in panes:
+    pick(sess, cwd, True)
+for sess, cwd in panes:
+    if sess not in chosen:
+        pick(sess, cwd, False)
+
+for sess, _cwd in panes:
+    for suffix in (".session", ".busy"):
+        try:
+            os.remove(os.path.join(state, sess + suffix))
+        except OSError:
+            pass
+    picked = chosen.get(sess)
+    if not picked:
+        continue
+    sid = str(picked["id"])
+    tmp = os.path.join(state, sess + ".session.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(sid + "\n")
+    os.replace(tmp, os.path.join(state, sess + ".session"))
+    if sid in active:
+        with open(os.path.join(state, sess + ".busy"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+PY
+}
+
 snapshot() {
-  local slots="$1" slot sess cwd command restored=0
+  local slots="$1" slot sess cwd command restored=0 cache_key=""
+  local capdir="" panes_file="" active_file="" active_done=0
   command -v "$TMUX_CMD" >/dev/null 2>&1 || return 0
   mkdir -p "$STATE"
+  capdir=$(mktemp -d "${TMPDIR:-/tmp}/terminal-capture.XXXXXX" 2>/dev/null || true)
+  if [ -n "$capdir" ]; then
+    panes_file="$capdir/panes.tsv"; active_file="$capdir/active.json"
+    : > "$panes_file" || capdir=""
+  fi
   for ((slot = 1; slot <= slots; slot++)); do
     sess=$(slot_name "$slot")
     if ! "$TMUX_CMD" has-session -t "=$sess" 2>/dev/null; then
-      # An auto-restored OpenCode closes its pane when the user exits it. Drop the stale app
-      # marker but keep cwd, so the next attach is a shell and the next boot does not reopen it.
-      rm -f "$STATE/$sess.app"
+      # An auto-restored OpenCode closes its pane when the user exits it. Drop stale markers but
+      # keep cwd, so the next attach is a shell and the next boot does not reopen it.
+      rm -f "$STATE/$sess.app" "$STATE/$sess.session" "$STATE/$sess.busy"
       continue
     fi
     cwd=$("$TMUX_CMD" display-message -p -t "=$sess:" '#{pane_current_path}' 2>/dev/null) || continue
@@ -58,17 +147,122 @@ snapshot() {
       printf 'opencode\n' > "$STATE/$sess.app.tmp"
       mv "$STATE/$sess.app.tmp" "$STATE/$sess.app"
       restored=$((restored + 1))
+      if [ -n "$capdir" ]; then
+        printf '%s\t%s\n' "$sess" "$cwd" >> "$panes_file"
+        # Clear stale markers NOW: if this snapshot is killed before assignment runs, the pane
+        # must not carry a previous session/busy marker into the saved state.
+        rm -f "$STATE/$sess.session" "$STATE/$sess.busy"
+        cache_key=$(printf '%s' "$cwd" | sha256sum 2>/dev/null | cut -d' ' -f1)
+        if [ -n "$cache_key" ] && [ -f "$capdir/cwd-$cache_key.json" ]; then
+          cp "$capdir/cwd-$cache_key.json" "$capdir/$sess.json"
+        else
+          (cd "$cwd" && timeout 5 opencode session list --max-count 100 --format json \
+            >"$capdir/$sess.json" 2>/dev/null) || true
+          [ -n "$cache_key" ] && cp "$capdir/$sess.json" "$capdir/cwd-$cache_key.json" 2>/dev/null || true
+        fi
+        if [ "$active_done" = 0 ]; then
+          active_done=1
+          (cd "$cwd" && timeout 5 opencode api get /api/session/active >"$active_file" 2>/dev/null) || true
+        fi
+      fi
     else
       # Do not let an old marker restart OpenCode after the user has exited it.
-      rm -f "$STATE/$sess.app"
+      rm -f "$STATE/$sess.app" "$STATE/$sess.session" "$STATE/$sess.busy"
     fi
     printf '[terminal] snapshot: %s cwd=%s app=%s\n' "$sess" "$cwd" "$command"
   done
+  if [ -n "$capdir" ]; then
+    assign_captured_sessions "$capdir" "$panes_file" "$active_file" || true
+    rm -rf "$capdir"
+  fi
   printf '[terminal] snapshot: %d OpenCode terminal(s) marked for restoration\n' "$restored"
 }
 
+# One-shot continuation for a session that was busy when the previous runner ended. Runs detached
+# after restore; every step is re-checked so a session the user has since finished, stopped, or
+# manually resumed never receives a duplicate prompt.
+continue_after_restore() {
+  local sess="$1" sid="$2" cwd="$3" tmp="" cmd="" try
+  printf '[terminal] continue-check: %s session=%s cwd=%s\n' "$sess" "$sid" "$cwd"
+  tmp=$(mktemp "${TMPDIR:-/tmp}/terminal-continue.XXXXXX" 2>/dev/null || true)
+  [ -n "$tmp" ] || return 0
+  # Expand now: an quoted trap would reference the function-local $tmp after it has gone out of scope.
+  trap "rm -f '$tmp' '$tmp.active' '$tmp.msg'" EXIT
+  local ready=0
+  for try in $(seq 1 30); do
+    if ! "$TMUX_CMD" has-session -t "=$sess" 2>/dev/null; then
+      printf '[terminal] continue-check: pane %s is gone; not continuing\n' "$sess"; return 0
+    fi
+    cmd=$("$TMUX_CMD" display-message -p -t "=$sess:" '#{pane_current_command}' 2>/dev/null || true)
+    if [ "$cmd" != opencode ]; then
+      printf '[terminal] continue-check: pane %s no longer runs opencode (%s); not continuing\n' "$sess" "$cmd"
+      return 0
+    fi
+    if (cd "$cwd" && timeout 10 opencode api get "/api/session/$sid" >"$tmp" 2>/dev/null) && [ -s "$tmp" ]; then
+      ready=1; break
+    fi
+    sleep 2
+  done
+  [ "$ready" = 1 ] || { printf '[terminal] continue-check: session API unreachable; not continuing\n'; return 0; }
+
+  # Already running (the user resumed it by hand after reopening): never double-prompt.
+  if (cd "$cwd" && timeout 10 opencode api get /api/session/active >"$tmp.active" 2>/dev/null) \
+     && python3 - "$tmp.active" "$sid" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+active = data.get("data") if isinstance(data, dict) else data
+raise SystemExit(0 if isinstance(active, dict) and sys.argv[2] in active else 1)
+PY
+  then
+    printf '[terminal] continue-check: session %s is already running; leaving it alone\n' "$sid"
+    return 0
+  fi
+
+  # Guard against a stale busy marker (e.g. an autosave captured the session mid-work but it
+  # finished cleanly afterwards): only continue when the newest assistant step did NOT finish.
+  # Fail-closed: if the history cannot be fetched/parsed, do NOT send a prompt.
+  if ! (cd "$cwd" && timeout 10 opencode api get "/api/session/$sid/message?limit=10" >"$tmp.msg" 2>/dev/null); then
+    printf '[terminal] continue-check: could not fetch session history; not continuing (fail-closed)\n'
+    return 0
+  fi
+  local verdict=done
+  if command -v python3 >/dev/null 2>&1; then
+    verdict=$(python3 - "$tmp.msg" <<'PY' 2>/dev/null || echo done
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("done"); raise SystemExit
+items = data.get("data") if isinstance(data, dict) else data
+if not isinstance(items, list):
+    print("done"); raise SystemExit
+for msg in items:  # newest first
+    if isinstance(msg, dict) and msg.get("type") == "assistant":
+        finish = msg.get("finish")
+        print("done" if finish and finish != "error" and not msg.get("error") else "prompt")
+        raise SystemExit
+print("prompt")
+PY
+)
+  fi
+  if [ "$verdict" = done ]; then
+    printf '[terminal] continue-check: session %s last step finished cleanly; leaving it idle\n' "$sid"
+    return 0
+  fi
+
+  printf '[terminal] continue-check: session %s was busy and unfinished; sending one continuation prompt\n' "$sid"
+  if ! (cd "$cwd" && timeout 30 opencode api post "/api/session/$sid/prompt" \
+      --data '{"text":"Continue the previous task from where it stopped. Review the conversation and the current workspace state, do not repeat work that already finished, and continue until the task is complete or you are genuinely blocked."}' \
+      >>"$STATE/$sess.continue.log" 2>&1); then
+    printf '[terminal] continue-check: continuation prompt failed; see %s.continue.log\n' "$STATE/$sess"
+  fi
+}
+
 restore() {
-  local slots="$1" slot sess cwd app restored=0 shells=0
+  local slots="$1" slot sess cwd app sid busy restored=0 shells=0
   command -v "$TMUX_CMD" >/dev/null 2>&1 || return 0
   for ((slot = 1; slot <= slots; slot++)); do
     sess=$(slot_name "$slot")
@@ -77,13 +271,28 @@ restore() {
     "$TMUX_CMD" has-session -t "=$sess" 2>/dev/null && continue
     cwd=$(slot_cwd "$sess")
     app=$(cat "$STATE/$sess.app" 2>/dev/null || true)
+    sid=$(cat "$STATE/$sess.session" 2>/dev/null || true)
+    busy=$(cat "$STATE/$sess.busy" 2>/dev/null || true)
+    case "$sid" in ses_[A-Za-z0-9_-]*) ;; *) sid="";; esac
     case "$app" in
       opencode)
         if command -v opencode >/dev/null 2>&1; then
-          # Start only the TUI, directly in the pane: no wrapper, prompt, session selection,
-          # input replay or automatic continuation of unfinished work.
-          "$TMUX_CMD" new-session -d -s "$sess" -c "$cwd" opencode
+          if [ -n "$sid" ]; then
+            # Reopen the very same session in the very same directory, not a fresh conversation.
+            "$TMUX_CMD" new-session -d -s "$sess" -c "$cwd" opencode --session "$sid"
+          else
+            "$TMUX_CMD" new-session -d -s "$sess" -c "$cwd" opencode
+          fi
           restored=$((restored + 1))
+          if [ "$busy" = 1 ] && [ -n "$sid" ]; then
+            printf '[terminal] restore: %s was busy at snapshot; scheduling a guarded continuation check\n' "$sess"
+            if command -v setsid >/dev/null 2>&1; then
+              setsid bash "$0" continue "$sess" "$sid" "$cwd" >>"$STATE/$sess.continue.log" 2>&1 </dev/null &
+            else
+              nohup bash "$0" continue "$sess" "$sid" "$cwd" >>"$STATE/$sess.continue.log" 2>&1 </dev/null &
+            fi
+            rm -f "$STATE/$sess.busy"   # schedule once; the next snapshot re-derives it live
+          fi
         else
           printf '[terminal] restore: opencode is unavailable; opening a shell in %s\n' "$sess" >&2
           "$TMUX_CMD" new-session -d -s "$sess" -c "$cwd"
@@ -116,5 +325,6 @@ case "${1:-}" in
   snapshot) [ "$#" -eq 2 ] && snapshot "$2";;
   restore) [ "$#" -eq 2 ] && restore "$2";;
   attach) [ "$#" -eq 2 ] && attach "$2";;
-  *) echo "usage: tmux-session.sh snapshot|restore SLOTS | attach SLOT" >&2; exit 2;;
+  continue) [ "$#" -eq 4 ] && continue_after_restore "$2" "$3" "$4";;
+  *) echo "usage: tmux-session.sh snapshot|restore|attach SLOTS | continue SESSION SLOT SESSIONID CWD" >&2; exit 2;;
 esac

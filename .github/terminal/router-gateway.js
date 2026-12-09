@@ -88,14 +88,16 @@ function authorized(req) {
 function sendJson(res, status, message, code, extraHeaders = {}) {
   if (res.destroyed || res.writableEnded) return;
   const body = Buffer.from(JSON.stringify({ error: { message, type: 'gateway_error', code } }));
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': body.length,
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    ...extraHeaders,
-  });
-  res.end(body);
+  try {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
+    });
+    res.end(body);
+  } catch { /* client vanished between the check and the write; nothing to do */ }
 }
 
 function readBody(req) {
@@ -292,7 +294,7 @@ async function pumpSubscriber(sub) {
     updateUpstreamFlow(sub.entry);
   }
   if (!sub.closed && !sub.queue.length && sub.ending) {
-    sub.res.end();
+    try { sub.res.end(); } catch { /* already gone */ }
     closeSubscriber(sub);
   }
 }
@@ -302,7 +304,7 @@ function queueWrite(sub, chunk) {
   sub.queue.push(chunk);
   sub.queuedBytes += chunk.length;
   updateUpstreamFlow(sub.entry);
-  pumpSubscriber(sub);
+  pumpSubscriber(sub).catch(() => closeSubscriber(sub));
 }
 
 function closeSubscriber(sub) {
@@ -325,13 +327,19 @@ function startSubscriber(sub) {
   sub.history = sub.entry.chunks.slice();
   sub.historyIndex = 0;
   sub.historyRemaining = sub.entry.size;
-  sub.res.writeHead(sub.entry.status, publicHeaders(sub.entry, sub.cacheState, false));
+  try {
+    sub.res.writeHead(sub.entry.status, publicHeaders(sub.entry, sub.cacheState, false));
+  } catch {
+    // The socket died after our last close check but before its close event ran. Closing this
+    // subscriber must never take the whole gateway down (that turned /v1/ into a hard 502).
+    closeSubscriber(sub);
+  }
 }
 
 function endSubscriber(sub) {
   if (sub.closed) return;
   sub.ending = true;
-  pumpSubscriber(sub);
+  pumpSubscriber(sub).catch(() => closeSubscriber(sub));
 }
 
 function finishEntry(entry, cacheable) {
@@ -440,17 +448,17 @@ function attach(entry, res, cacheState) {
   res.on('close', () => closeSubscriber(sub));
   if (entry.status) {
     startSubscriber(sub);
-    pumpSubscriber(sub);
+    pumpSubscriber(sub).catch(() => closeSubscriber(sub));
   }
 }
 
 async function replay(res, status, headers, chunks) {
-  res.writeHead(status, headers);
+  try { res.writeHead(status, headers); } catch { return; }
   for (const chunk of chunks) {
     if (res.destroyed) return;
     await writeChunk(res, chunk);
   }
-  if (!res.destroyed) res.end();
+  if (!res.destroyed) { try { res.end(); } catch { /* already gone */ } }
 }
 
 async function handle(req, res) {
@@ -533,6 +541,16 @@ async function handle(req, res) {
   if (!res.destroyed) attach(entry, res, 'BYPASS');
   runUpstream(entry, req, body);
 }
+
+// Last-resort guards: one bad socket must degrade a single request, never kill the gateway and
+// turn every later /v1/ call into a 502 until the next runner. Logged, then we keep serving; the
+// supervisor loop in terminal.sh still restarts the process if it ever does exit.
+process.on('uncaughtException', error => {
+  console.error('[router-gateway] uncaughtException (continuing): ' + (error && error.stack || error));
+});
+process.on('unhandledRejection', error => {
+  console.error('[router-gateway] unhandledRejection (continuing): ' + (error && error.stack || error));
+});
 
 const server = http.createServer((req, res) => {
   // Client resets are expected while a generation continues in the background; never let a socket

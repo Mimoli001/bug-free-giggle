@@ -61,7 +61,26 @@ notify() {  # optional Telegram message (keeps the URL out of public logs)
   curl -fsS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=$TG_CHAT_ID" --data-urlencode "text=$1" >/dev/null || true
 }
-assets() { timeout 30 gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true; }
+assets() {
+  # NOT `gh release view --json assets`: that returns only the first 30 assets (one API page), so
+  # once this release held 3+ snapshots restore/retention only ever saw the OLDEST page and every
+  # newer snapshot was invisible -- then deleted as "not in keep" by a later save. Page the REST
+  # assets endpoint explicitly (100/page) so all snapshots are always visible.
+  # Returns non-zero (and prints nothing) on any API failure, so callers can distinguish "listing
+  # failed" from "listing succeeded and is genuinely empty" -- conflating them once bricked boots.
+  local rid out
+  rid=$(timeout 30 gh release view "$TAG" -R "$REPO" --json databaseId -q .databaseId 2>/dev/null) || return 1
+  [ -n "$rid" ] || return 1
+  out=$(timeout 60 gh api --paginate "repos/$REPO/releases/$rid/assets?per_page=100" --jq '.[].name' 2>/dev/null) || return 1
+  printf '%s\n' "$out"
+}
+sort_stamps() {
+  # Legacy stamps are <epoch-ns><BASHPID> with a VARIABLE-WIDTH pid suffix, so plain numeric sort
+  # ranks a 25-digit stamp from hours ago above a 24-digit stamp from now (proven against real
+  # release assets: Dec09 00:08 sorted ahead of Dec09 05:08 and 07:17). The epoch-ns prefix is
+  # fixed-width (19 chars); rank by it first, then by the full stamp. New stamps are fixed-width.
+  awk '{print substr($0,1,19), $0}' | sort -r | awk '{print $2}'
+}
 fingerprint() { $SUDO find "$STATE_DIR" -type f -printf '%P\0%s\0%T@\0' 2>/dev/null | sha256sum | cut -d' ' -f1; }
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
@@ -91,11 +110,31 @@ publish_live() {
 restore() {
   : "${STATE_PASSPHRASE:?}"; need zstd zstd
   $SUDO rm -f "$STATE_DIR.restored"; $SUDO mkdir -p "$STATE_DIR"
-  local stamps ts ok=0
-  stamps=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort -rn)
-  if [ -z "$stamps" ]; then
-    log "restore: no snapshot found — this is a first run (nothing to restore)"
+  local stamps="" ts ok=0 names="" release_exists=0 listed=0 try err err_lc
+  # Distinguish three cases that used to be conflated (and once bricked every later run):
+  # (a) no release at all -> genuine first run, boot empty;
+  # (b) release exists but cannot be listed after retries -> refuse empty boot (complete snapshots
+  #     may exist; a later save+retention could then delete them) -- a rerun can recover;
+  # (c) release exists, listing succeeds, but holds no complete snapshot yet (e.g. the first-ever
+  #     save died before publishing .done) -> boot empty, there is nothing to lose.
+  for try in 1 2 3; do
+    if err=$(timeout 30 gh release view "$TAG" -R "$REPO" 2>&1 >/dev/null); then release_exists=1; break; fi
+    err_lc=$(printf '%s' "$err" | tr 'A-Z' 'a-z')
+    case "$err_lc" in *not\ found*|*404*) release_exists=0; break;; esac
+    sleep 2
+  done
+  if [ "$release_exists" = 1 ]; then
+    for try in 1 2 3; do
+      if names=$(assets); then listed=1; break; fi
+      sleep 2
+    done
+    [ "$listed" = 1 ] || { log "restore: could not list snapshot assets after retries — refusing empty boot"; echo "::error title=Restore failed::could not list terminal-state assets; refusing empty boot (rerun once the API recovers)"; exit 1; }
+    stamps=$(printf '%s\n' "$names" | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps)
+    [ -n "$stamps" ] || log "restore: release exists but holds no complete snapshot yet — booting empty (nothing to lose)"
   else
+    log "restore: no snapshot found — this is a first run (nothing to restore)"
+  fi
+  if [ -n "$stamps" ]; then
     for ts in $stamps; do
       log "restore: trying snapshot $ts"
       $SUDO find "$STATE_DIR" -mindepth 1 -delete
@@ -137,7 +176,7 @@ PY
 
 _save_locked() (
   local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status pipeline_rc
-  T0=$(date +%s); ts="$(date +%s%N)$BASHPID"   # nanoseconds + PID: no same-second asset collisions
+  T0=$(date +%s); ts="$(date +%s%N)$(printf '%06d' "$BASHPID")"   # fixed-width stamp: ns + zero-padded PID, so lexicographic order == chronological order; no same-second collisions
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
   fp=$(fingerprint)
   if [ -z "${FORCE_SAVE:-}" ] && [ -f "$WORK/last.fp" ] && [ "$fp" = "$(cat "$WORK/last.fp")" ]; then
@@ -242,10 +281,16 @@ _save_locked() (
   [ "${missing:-0}" = 0 ] || return 1
   echo "$fp" > "$WORK/last.fp"     # only after a verified upload, so a failure is retried on the next autosave
 
-  # Retention: keep the newest $KEEP complete snapshots.
-  keep_ts=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort -rn | head -n "$KEEP")
+  # Retention: keep the newest $KEEP complete snapshots. The snapshot just published is ALWAYS
+  # kept (explicit guard, independent of sort/pagination quirks above), and only assets that parse
+  # as state-* of an older, non-kept snapshot are deleted -- never unrelated release assets.
+  keep_ts=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps | head -n "$KEEP")
+  case " $keep_ts " in *" $ts "*) ;; *) keep_ts="$ts
+$keep_ts";; esac
   for a in $(assets); do
     t=$(echo "$a" | sed -n 's/^state-\([0-9]\+\)\..*/\1/p')
+    [ -n "$t" ] || continue
+    [ "$t" = "$ts" ] && continue
     echo "$keep_ts" | grep -qx "$t" || timeout --foreground 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y || true
   done
   nchunks=$(wc -l < "$out/state-$ts.done" | tr -d ' ')
@@ -428,7 +473,9 @@ boot() {
     # The PID record is persisted with ~/.9router; on a fresh container those PIDs belong to
     # unrelated processes, so drop the stale hint and let the launcher probe the port instead.
     rm -f "$HOME/.9router/launcher.pid"
-    nohup 9router --no-browser --skip-update --port 20128 </dev/null >/tmp/9router.log 2>&1 &
+    # Supervised loop: a one-shot nohup left a dead 9router (and a dead public /v1/) until the next
+    # runner whenever the process exited mid-session. Restart in place after 2s; config is on disk.
+    nohup bash -c "while :; do 9router --no-browser --skip-update --port 20128 >>/tmp/9router.log 2>&1; echo '[terminal] 9router exited; restarting in 2s' >>/tmp/9router.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
   '
   local router_up=0
   for _ in $(seq 1 30); do
@@ -458,18 +505,27 @@ boot() {
     # The DB files belong to the container user (uid 1000, see restore chown), so the helper must
     # run via $SUDO like every other host-side STATE_DIR database access (sqlite_backup); as the
     # runner user it would silently fail to write and the gateway would start keyless.
-    local router_upstream_key=""
-    if [ -f "$STATE_DIR/persist/9router/db/data.sqlite" ]; then
+    # Provision with retries: on a fresh container the DB file/schema may only appear after the
+    # first storage-backed request, so warm /v1/models (loopback, no key needed) and retry a few
+    # times instead of giving up keyless on the first miss.
+    local router_upstream_key="" router_db="" key_try
+    for key_try in 1 2 3 4 5; do
+      docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:20128/v1/models 2>/dev/null || true
+      router_db=$($SUDO find "$STATE_DIR/persist/9router" -name 'data.sqlite' -print -quit 2>/dev/null || true)
+      [ -n "$router_db" ] || { sleep 1; continue; }
       router_upstream_key=$($SUDO python3 "$here/router-upstream-key.py" \
-        "$STATE_DIR/persist/9router/db/data.sqlite" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)
-      case "$router_upstream_key" in sk-????????????????????????????????) ;; *) router_upstream_key="";; esac
-    fi
+        "$router_db" "$STATE_DIR/persist/9router/machine-id" 2>/dev/null || true)
+      case "$router_upstream_key" in sk-????????????????????????????????) break;; *) router_upstream_key="";; esac
+      sleep 1
+    done
     if [ -n "$router_upstream_key" ]; then log "9router gateway upstream key ready (dedicated gateway-public key)"
     else log "WARNING: dedicated 9router gateway key unavailable; gateway will present no upstream key"; fi
+    # Supervised loop for the same reason as 9router above: the public /v1/ route must not stay
+    # dead (Cloudflare 502) until the next runner if the gateway process ever exits mid-session.
     docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN="$TTYD_PASS" \
       -e ROUTER_UPSTREAM_KEY="$router_upstream_key" \
       -e ROUTER_GATEWAY_PORT="$ROUTER_GATEWAY_PORT" -e ROUTER_UPSTREAM_PORT=20128 \
-      "$CNAME" bash -lc 'exec node /tmp/router-gateway.js >>/tmp/router-gateway.log 2>&1'
+      "$CNAME" bash -lc 'while :; do node /tmp/router-gateway.js >>/tmp/router-gateway.log 2>&1; echo "[router-gateway] exited; restarting in 2s" >>/tmp/router-gateway.log; sleep 2; done'
     unset router_upstream_key
     if [ -n "$router_gateway_ip" ]; then
       local router_try=0
@@ -481,7 +537,15 @@ boot() {
       done
     fi
   fi
-  if [ "$router_gateway_ok" = 1 ]; then log "9router public gateway is up at /v1/ (Bearer auth, 10-minute replay cache)"
+  if [ "$router_gateway_ok" = 1 ]; then
+    log "9router public gateway is up at /v1/ (Bearer auth, 10-minute replay cache)"
+    # End-to-end auth proof through the gateway itself, including a forwarded-for header like the
+    # ones nginx/cloudflared add: 9router must accept this (stripped headers + dedicated key).
+    local gw_code
+    gw_code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' -H 'X-Forwarded-For: 203.0.113.1' \
+      -H "Authorization: Bearer $TTYD_PASS" "http://$router_gateway_ip:$ROUTER_GATEWAY_PORT/v1/models" || true)
+    if [ "$gw_code" = 200 ]; then log "9router gateway end-to-end check OK (/v1/models via gateway)"
+    else log "WARNING: 9router gateway end-to-end check returned HTTP $gw_code (see /tmp/router-gateway.log and /tmp/9router.log inside the container)"; fi
   else log "9router public gateway is disabled (it requires 9router and TTYD_PASS)"; fi
 
   # OpenCode phone app: keep OpenTunnel as a fallback, but also expose the same API through the
@@ -577,8 +641,9 @@ boot() {
   docker exec -u $CUSER $CNAME $sh '[ -f /persist/bootstrap.sh ] && bash /persist/bootstrap.sh || true'
 
   # Recreate only the tmux sessions that existed in the restored snapshot. A slot whose live
-  # foreground process was opencode gets a fresh, idle TUI in the same cwd; every other slot
-  # gets a shell. No prompt, session selection or unfinished request is replayed.
+  # foreground process was opencode reopens the SAME OpenCode session in the same cwd; only a
+  # slot that was actively running (busy) at snapshot time also gets one continuation prompt,
+  # and only if its last assistant step never finished. Idle/stopped slots stay idle.
   docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null
   docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh
   if ! docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
@@ -1198,9 +1263,11 @@ NGX
 }
 
 # ---------------------------------------------------------------- final / hold
-# Remember each slot's cwd and whether its live foreground process is OpenCode. Processes and
-# tmux servers cannot cross a runner boundary; boot recreates only that observed state and never
-# replays prompts or other terminal input. The helper keeps all nested tmux quoting out of ttyd.
+# Remember each slot's cwd, whether its live foreground process is OpenCode, which OpenCode
+# session that pane had, and whether that session was actively running at snapshot time. Processes
+# and tmux servers cannot cross a runner boundary; boot recreates that observed state, and only a
+# busy slot whose last step never finished receives a single continuation prompt. The helper keeps
+# all nested tmux quoting out of ttyd.
 snapshot_sessions() {
   local here
   # Every docker call here is time-bounded: an unbounded inspect/cp once wedged an autosave (and
@@ -1209,7 +1276,7 @@ snapshot_sessions() {
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   if ! timeout 15 docker cp "$here/tmux-session.sh" "$CNAME:/tmp/terminal-tmux.sh" >/dev/null 2>&1 \
       || ! timeout 10 docker exec -u root "$CNAME" chmod 644 /tmp/terminal-tmux.sh >/dev/null 2>&1 \
-      || ! timeout 15 docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
+      || ! timeout $((20 + 6 * TERM_SLOTS)) docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" \
         bash /tmp/terminal-tmux.sh snapshot "$TERM_SLOTS"; then
     log "WARNING: could not capture terminal session state; saving the remaining files anyway"
   fi
