@@ -120,6 +120,15 @@ snapshot() {
   local capdir="" panes_file="" active_file="" active_done=0
   command -v "$TMUX_CMD" >/dev/null 2>&1 || return 0
   mkdir -p "$STATE"
+  # No tmux server/sessions at all usually means boot died BEFORE restore ran (or the container is
+  # fresh): the restored markers on disk are the only record of what was running, and the per-slot
+  # "missing session" cleanup below would erase them -- which is exactly how failed-boot final
+  # saves once wiped every OpenCode marker, so the next boot opened plain shells everywhere.
+  # Preserve markers in that case; per-slot clearing only applies when a server is actually up.
+  if ! "$TMUX_CMD" list-sessions >/dev/null 2>&1; then
+    printf '[terminal] snapshot: tmux server has no sessions; preserving existing slot markers\n'
+    return 0
+  fi
   capdir=$(mktemp -d "${TMPDIR:-/tmp}/terminal-capture.XXXXXX" 2>/dev/null || true)
   if [ -n "$capdir" ]; then
     panes_file="$capdir/panes.tsv"; active_file="$capdir/active.json"
