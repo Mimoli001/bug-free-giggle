@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restrict Mrouter to an allowlist of providers (default: qoder,opencode).
+"""Restrict Mrouter to an allowlist of providers (default: opencode only).
 
 Mrouter is seeded from the 9router data dir on first boot, which carries every
 provider connection and custom model from that install. This fork must only
@@ -22,9 +22,9 @@ import sqlite3
 import sys
 import urllib.request
 
-DEFAULT_ALLOWED = ("qoder", "opencode")
+DEFAULT_ALLOWED = ("opencode",)
 # Model-id prefixes / uiAliases that belong to the allowlisted providers.
-ALLOWED_ALIASES = {"qoder", "qd", "opencode", "oc"}
+ALLOWED_ALIASES = {"opencode", "oc"}
 
 
 def model_prefix(model):

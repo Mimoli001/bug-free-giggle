@@ -20,8 +20,8 @@ LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside 
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
 OPENCODE_PORT=49374                              # OpenCode API (container bridge only, proxied at /api/)
 ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
-MROUTER_PORT=20131                               # Mrouter server (fork built from ./mrouter in this repo; loopback only)
-MROUTER_GATEWAY_PORT=20132                       # token/caching sidecar in front of Mrouter (proxied at /mr/v1/)
+MROUTER_PORT=53817                               # Mrouter server (fork built from ../mrouter; fixed uncommon port, loopback only)
+MROUTER_GATEWAY_PORT=53818                       # token/caching sidecar in front of Mrouter (proxied at /mr/v1/)
 # 9router is PINNED: the gateway, upstream-key provisioning and DB assumptions in this repo are
 # built and tested against 0.5.128, and a silent npm upgrade once changed its remote-API auth
 # behaviour under us. Override only deliberately, via the NINEROUTER_VERSION repo variable.
@@ -774,15 +774,15 @@ boot() {
     else log "WARNING: 9router gateway end-to-end check returned HTTP $gw_code (see /tmp/router-gateway.log and /tmp/9router.log inside the container)"; fi
   else log "9router public gateway is disabled (it requires 9router and TTYD_PASS)"; fi
 
-  # Mrouter: the fork in ./mrouter of this repo (sparse-checked-out alongside .github), built
+  # Mrouter: the fork in mrouter/ of this repo (sparse-checked-out alongside .github), built
   # inside the container at boot and served loopback-only, exactly like 9router above. Its data
   # lives in the persisted ~/.mrouter (seeded from ~/.9router on first boot). The public endpoint
   # is a SECOND instance of the same gateway sidecar at /mr/v1/, authenticated with the same
   # Bearer TTYD_PASS and presenting a dedicated "gateway-mr" upstream key provisioned in
   # Mrouter's own database (same style as gateway-public for 9router). Fail-open: any failure
   # here only disables /mr/v1/, never the existing 9router /v1/.
-  if [ -n "${TTYD_PASS:-}" ] && [ -d "$here/../..//mrouter" ]; then
-    local mrouter_src_host="$here/../.."
+  if [ -n "${TTYD_PASS:-}" ] && [ -d "$here/../../mrouter" ]; then
+    local mrouter_src_host="$here/.."
     if docker cp "$mrouter_src_host/mrouter" "$CNAME:/home/$CUSER/mrouter-src" >/dev/null 2>&1; then
       # Seed ~/.mrouter from ~/.9router on first boot (settings, keys, catalogs, runtime deps),
       # using an online SQLite backup so the live 9router DB is never copied inconsistently.
@@ -822,23 +822,23 @@ src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
         docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
           if command -v pgrep >/dev/null 2>&1 && pgrep -f "mrouter-src/.next/standalone/custom-server" >/dev/null 2>&1; then exit 0; fi
           rm -f "$HOME/.mrouter/launcher.pid"
-          nohup bash -c "while :; do DATA_DIR=$HOME/.mrouter PORT=20131 HOSTNAME=127.0.0.1 node $HOME/mrouter-src/.next/standalone/custom-server.js --port 20131 >>/tmp/mrouter.log 2>&1; echo \"[terminal] mrouter exited; restarting in 2s\" >>/tmp/mrouter.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
+          nohup bash -c "while :; do DATA_DIR=$HOME/.mrouter PORT=53817 HOSTNAME=127.0.0.1 node $HOME/mrouter-src/.next/standalone/custom-server.js --port 53817 >>/tmp/mrouter.log 2>&1; echo \"[terminal] mrouter exited; restarting in 2s\" >>/tmp/mrouter.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
         '
         local mrouter_up=0
         for _ in $(seq 1 90); do
-          if docker exec -u "$CUSER" "$CNAME" curl -sS -m 2 -o /dev/null http://127.0.0.1:20131/ 2>/dev/null; then
+          if docker exec -u "$CUSER" "$CNAME" curl -sS -m 2 -o /dev/null http://127.0.0.1:53817/ 2>/dev/null; then
             mrouter_up=1; break
           fi
           sleep 1
         done
         if [ "$mrouter_up" = 1 ]; then
-          log "mrouter is running in the background (127.0.0.1:20131)"
+          log "mrouter is running in the background (127.0.0.1:53817)"
           [ -n "$router_gateway_ip" ] || router_gateway_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
           docker cp "$here/router-gateway.js" "$CNAME:/tmp/router-gateway.js" >/dev/null
           docker exec -u root "$CNAME" chmod 644 /tmp/router-gateway.js
           local mrouter_upstream_key="" mrouter_db="" mkey_try
           for mkey_try in $(seq 1 30); do
-            docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:20131/v1/models 2>/dev/null || true
+            docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:53817/v1/models 2>/dev/null || true
             mrouter_db=""
             [ -f "$STATE_DIR/persist/mrouter/db/data.sqlite" ] && mrouter_db="$STATE_DIR/persist/mrouter/db/data.sqlite"
             [ -n "$mrouter_db" ] || mrouter_db=$($SUDO find "$STATE_DIR/persist/mrouter/db" -maxdepth 1 -name 'data.sqlite' -print -quit 2>/dev/null || true)
@@ -874,7 +874,7 @@ src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
             else log "WARNING: mrouter gateway end-to-end check returned HTTP $mgw_code (see /tmp/router-gateway-mr.log and /tmp/mrouter.log inside the container)"; fi
           else log "WARNING: mrouter gateway did not come up (see /tmp/router-gateway-mr.log inside the container)"; fi
         else
-          log "WARNING: mrouter is not answering on 20131 yet; see /tmp/mrouter.log inside the container"
+          log "WARNING: mrouter is not answering on 53817 yet; see /tmp/mrouter.log inside the container"
         fi
       else
         log "WARNING: mrouter build failed; see /tmp/mrouter-build.log inside the container (9router /v1/ is unaffected)"

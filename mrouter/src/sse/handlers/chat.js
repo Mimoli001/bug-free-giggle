@@ -115,7 +115,7 @@ export async function handleChat(request, clientRawRequest = null) {
     const provider = providerIdFromAlias(modelStr.slice(0, modelStr.indexOf("/")));
     if (!isForkAllowedProvider(provider)) {
       log.warn("AUTH", `[Mrouter] provider "${provider}" is disabled in this fork`);
-      return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (only opencode + qoder)`);
+      return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
     }
   }
 

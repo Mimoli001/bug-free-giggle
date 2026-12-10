@@ -53,9 +53,9 @@ implemented in `open-sse/utils/opencodeFingerprint.js`).
 ```bash
 npm install
 npm run build
-DATA_DIR="$HOME/.mrouter" PORT=20128 HOSTNAME=0.0.0.0 npm run start
+DATA_DIR="$HOME/.mrouter" PORT=53817 HOSTNAME=0.0.0.0 npm run start
 # CLI launcher (after `npm run cli:pack` or from cli/):
-node cli/cli.js --port 20128 --no-browser --skip-update
+node cli/cli.js --port 53817 --no-browser --skip-update
 ```
 
 ## Migrating settings from a 9Router install
@@ -84,9 +84,24 @@ snapshot was regenerated accordingly.
 
 ## Provider restriction (opencode + qoder only)
 
-`open-sse/services/forkGuard.js` gates this fork to the OpenCode free lane
-and Qoder: `/v1/models` only lists `oc/*` and `qd/*`, `parseModel` rejects any
-other provider before credentials lookup or upstream calls, and the dashboard
-providers listing shows only those two. The DB keeps all providers (read-only
-data), and 9router is untouched. Override with `MROUTER_ONLY_PROVIDERS`
-(comma-separated ids; empty string disables the guard).
+`open-sse/services/forkGuard.js` makes this fork **OpenCode-only**:
+`/v1/models` lists only `oc/*`, `parseModel` rejects any other provider before
+credentials lookup or upstream calls, and the dashboard providers listing is
+filtered. No provider connections/keys are needed (opencode is noAuth via its
+virtual public connection); creating other providers' connections is refused
+in `connectionsRepo`. Usage history/logs persist like 9router. Override with
+`MROUTER_ONLY_PROVIDERS` (comma-separated ids; empty string disables the
+guard).
+
+
+## Fixed port and deployment layout (2026-12-10)
+
+- Mrouter's fixed, uncommon port is **53817** (loopback only), with its
+  token/caching gateway on **53818** (same Bearer TTYD_PASS + gateway-mr
+  upstream key pattern as 9router's 20128/20129).
+- Canonical source lives in this repo at **`mrouter/`**; the
+  terminal workflow sparse-checks out `mrouter` and boot builds it.
+- Public endpoint: `https://linux.mezd.ir/mr/v1` (nginx strips `/mr/`).
+- `AGENTS.md` here mandates: after any change, re-read every affected area
+  twice, build/test (including blocked-provider and 9router-untouched
+  checks), and only then commit + push.

@@ -384,6 +384,9 @@ export async function buildModelsList(kindFilter, options = {}) {
   try {
     connections = await getProviderConnections();
     connections = connections.filter(c => c.isActive !== false);
+    // Mrouter fork: OpenCode-only — only allowlisted providers are enumerated
+    // here (connections themselves are untouched in the DB).
+    connections = connections.filter(c => isForkAllowedProvider(c.provider));
   } catch (e) {
     console.log("Could not fetch providers, returning all models");
   }

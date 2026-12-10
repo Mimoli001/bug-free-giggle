@@ -1,10 +1,11 @@
-// Mrouter fork restriction: this instance exposes ONLY the OpenCode free lane
-// and Qoder (user decision 2026-12-10). The data layer is untouched (all
-// providers remain in the DB); this guard decides what can be listed or used.
-// Override with MROUTER_ONLY_PROVIDERS (comma-separated provider ids); empty
-// string disables the guard entirely (e.g. for a stock 9router build).
+// Mrouter fork restriction: this instance is OpenCode-ONLY (user decision
+// 2026-12-10). No provider connections/keys are needed: opencode is noAuth and
+// is served from its virtual public connection. The data layer is otherwise
+// untouched (usage history/logs persist like 9router). Override with
+// MROUTER_ONLY_PROVIDERS (comma-separated provider ids); empty string disables
+// the guard entirely (e.g. for a stock 9router build or for tests).
 
-const DEFAULT_ALLOWED = ["opencode", "qoder"];
+const DEFAULT_ALLOWED = ["opencode"];
 
 export function forkAllowedProviderIds() {
   return (process.env.MROUTER_ONLY_PROVIDERS ?? DEFAULT_ALLOWED.join(","))
@@ -26,9 +27,6 @@ const FORK_ALIAS_MAP = {
   ocg: "opencode-go",
   ocz: "opencode-zen",
   opencode: "opencode",
-  qd: "qoder",
-  "qoder-cn": "qoder",
-  qoder: "qoder",
 };
 
 export function providerIdFromAlias(alias) {

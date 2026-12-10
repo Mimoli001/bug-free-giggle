@@ -89,6 +89,8 @@ function deriveConnectionName(data, fallbackName) {
   return fallbackName;
 }
 
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
+
 export async function getProviderConnections(filter = {}) {
   const db = await getAdapter();
   const where = [];
@@ -133,6 +135,9 @@ function reorderInTx(db, providerId) {
 }
 
 export async function createProviderConnection(data) {
+  if (!isForkAllowedProvider(data?.provider)) {
+    throw new Error(`[Mrouter] provider "${data?.provider}" connections are disabled in this fork (OpenCode-only; no keys needed)`);
+  }
   const db = await getAdapter();
   const now = new Date().toISOString();
   let result;
