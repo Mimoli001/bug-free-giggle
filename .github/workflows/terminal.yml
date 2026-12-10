@@ -24,6 +24,9 @@
 #            NINEROUTER_VERSION (default 0.5.128, the tested version): boot installs exactly that
 #            version and 9router runs with --skip-update, so it never updates on its own. Raise
 #            the pin deliberately only after re-testing the gateway against the new release.
+#            Mrouter (fork of 9router, source in ./mrouter of this repo) runs alongside it,
+#            built from source at boot and served at /mr/v1/ with the same Bearer TTYD_PASS +
+#            a dedicated gateway-mr upstream key. 9router at /v1/ is unchanged.
 #            Their config/data (~/.config/opencode, ~/.local/share/opencode, ~/.9router) and the
 #            GitHub CLI config (~/.config/gh) are part of the state snapshot, so logins, provider
 #            keys and settings survive a reboot / a new run of this action.
@@ -96,7 +99,11 @@ jobs:
       CLONE: ${{ inputs.clone }}
     steps:
       - uses: actions/checkout@v5
-        with: { sparse-checkout: .github, persist-credentials: false }
+        with:
+          sparse-checkout: |
+            .github
+            mrouter
+          persist-credentials: false
 
       - name: Preflight + job clock
         run: |
@@ -162,6 +169,7 @@ jobs:
           quick="$(cat "$RUNNER_TEMP/state-work/quick-url" 2>/dev/null || true)"
           opencode_url="$(cat "$RUNNER_TEMP/state-work/opencode-url" 2>/dev/null || true)"
           router_url="$(cat "$RUNNER_TEMP/state-work/router-url" 2>/dev/null || true)"
+          mrouter_url="$(cat "$RUNNER_TEMP/state-work/mrouter-url" 2>/dev/null || true)"
           if [ -z "$url" ]; then
             url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/state-work/cf.log" 2>/dev/null | grep -v '^https://api\.' | tail -n 1 || true)"
           fi
@@ -191,6 +199,13 @@ jobs:
                 echo
                 echo "### 9router OpenAI-compatible API"
                 echo "Base URL: \`$router_url\`"
+                echo "Authorization: \`Bearer <TTYD_PASS>\`"
+                echo "Identical successful POST responses are cached for 10 minutes; streams continue after disconnects."
+              fi
+              if [ -n "$mrouter_url" ]; then
+                echo
+                echo "### Mrouter OpenAI-compatible API"
+                echo "Base URL: \`$mrouter_url\`"
                 echo "Authorization: \`Bearer <TTYD_PASS>\`"
                 echo "Identical successful POST responses are cached for 10 minutes; streams continue after disconnects."
               fi

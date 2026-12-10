@@ -20,6 +20,8 @@ LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside 
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
 OPENCODE_PORT=49374                              # OpenCode API (container bridge only, proxied at /api/)
 ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
+MROUTER_PORT=20131                               # Mrouter server (fork built from ./mrouter in this repo; loopback only)
+MROUTER_GATEWAY_PORT=20132                       # token/caching sidecar in front of Mrouter (proxied at /mr/v1/)
 # 9router is PINNED: the gateway, upstream-key provisioning and DB assumptions in this repo are
 # built and tested against 0.5.128, and a silent npm upgrade once changed its remote-API auth
 # behaviour under us. Override only deliberately, via the NINEROUTER_VERSION repo variable.
@@ -36,7 +38,8 @@ SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
-# NOTE: ~/.9router (db, connect.env, runtime deps) and ~/.config/gh (hosts.yml, config.yml) are deliberately
+# NOTE: ~/.9router (db, connect.env, runtime deps), ~/.mrouter (db, runtime deps; its build output
+# under ~/mrouter-src is snapshot-excluded and rebuilt at boot) and ~/.config/gh (hosts.yml, config.yml) are deliberately
 # NOT excluded — they are bind-mounted into the container and must survive every snapshot/restore cycle.
 # Build outputs are the main reason checkpoints balloon: Rust target/, JS build+dist, the Dune
 # visual tool/artifact dirs and the pnpm store are all regenerable and must never be snapshotted.
@@ -234,7 +237,7 @@ restore() {
     [ "$ok" = 1 ] || { log "RESTORE FAILED: no snapshot could be restored (wrong STATE_PASSPHRASE?)"; echo "::error title=Restore failed::no snapshot could be restored — check STATE_PASSPHRASE"; exit 1; }
   fi
   $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,opentunnel,claude,codex,qoder}
-  $SUDO mkdir -p "$STATE_DIR/persist"/{9router,gh}   # tool configs live in the already-persisted /persist
+  $SUDO mkdir -p "$STATE_DIR/persist"/{9router,mrouter,gh}   # tool configs live in the already-persisted /persist
   $SUDO chown -R 1000:1000 "$STATE_DIR"
   fingerprint > "$WORK/last.fp"
   $SUDO touch "$STATE_DIR.restored"      # saving is refused until this exists (never clobber a good snapshot)
@@ -615,7 +618,7 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
-  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0 router_gateway_ip="" router_gateway_ok=0
+  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0 router_gateway_ip="" router_gateway_ok=0 mrouter_gateway_ok=0
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
@@ -630,6 +633,7 @@ boot() {
     -v "$STATE_DIR/codex:/home/$CUSER/.codex" \
     -v "$STATE_DIR/qoder:/home/$CUSER/.qoder" \
     -v "$STATE_DIR/persist/9router:/home/$CUSER/.9router" \
+    -v "$STATE_DIR/persist/mrouter:/home/$CUSER/.mrouter" \
     -v "$STATE_DIR/persist/gh:/home/$CUSER/.config/gh" \
     -e CLAUDE_CONFIG_DIR=/home/$CUSER/.claude -e CODEX_HOME=/home/$CUSER/.codex \
     -e LANG=$LANG_ENV -e LC_ALL=$LANG_ENV -e COLORTERM=truecolor \
@@ -769,6 +773,114 @@ boot() {
     if [ "$gw_code" = 200 ]; then log "9router gateway end-to-end check OK (/v1/models via gateway)"
     else log "WARNING: 9router gateway end-to-end check returned HTTP $gw_code (see /tmp/router-gateway.log and /tmp/9router.log inside the container)"; fi
   else log "9router public gateway is disabled (it requires 9router and TTYD_PASS)"; fi
+
+  # Mrouter: the fork in ./mrouter of this repo (sparse-checked-out alongside .github), built
+  # inside the container at boot and served loopback-only, exactly like 9router above. Its data
+  # lives in the persisted ~/.mrouter (seeded from ~/.9router on first boot). The public endpoint
+  # is a SECOND instance of the same gateway sidecar at /mr/v1/, authenticated with the same
+  # Bearer TTYD_PASS and presenting a dedicated "gateway-mr" upstream key provisioned in
+  # Mrouter's own database (same style as gateway-public for 9router). Fail-open: any failure
+  # here only disables /mr/v1/, never the existing 9router /v1/.
+  if [ -n "${TTYD_PASS:-}" ] && [ -d "$here/../..//mrouter" ]; then
+    local mrouter_src_host="$here/../.."
+    if docker cp "$mrouter_src_host/mrouter" "$CNAME:/home/$CUSER/mrouter-src" >/dev/null 2>&1; then
+      # Seed ~/.mrouter from ~/.9router on first boot (settings, keys, catalogs, runtime deps),
+      # using an online SQLite backup so the live 9router DB is never copied inconsistently.
+      docker exec -u "$CUSER" "$CNAME" bash -lc '
+        if [ ! -f "$HOME/.mrouter/db/data.sqlite" ] && [ -f "$HOME/.9router/db/data.sqlite" ]; then
+          mkdir -p "$HOME/.mrouter/db" "$HOME/.mrouter/auth"
+          python3 -c "
+import sqlite3, os
+src = sqlite3.connect(os.path.expanduser(\"~/.9router/db/data.sqlite\"), timeout=20)
+dst = sqlite3.connect(os.path.expanduser(\"~/.mrouter/db/data.sqlite\"))
+src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
+" || cp -a "$HOME/.9router/db/data.sqlite" "$HOME/.mrouter/db/data.sqlite"
+          cp -a "$HOME/.9router/auth/." "$HOME/.mrouter/auth/" 2>/dev/null || true
+          cp -a "$HOME/.9router/jwt-secret" "$HOME/.mrouter/jwt-secret" 2>/dev/null || true
+          cp -a "$HOME/.9router/machine-id" "$HOME/.mrouter/machine-id" 2>/dev/null || true
+          cp -a "$HOME/.9router/model-catalog.json" "$HOME/.mrouter/model-catalog.json" 2>/dev/null || true
+          cp -a "$HOME/.9router/model-catalog-raw.json" "$HOME/.mrouter/model-catalog-raw.json" 2>/dev/null || true
+          [ -d "$HOME/.9router/runtime" ] && cp -a "$HOME/.9router/runtime" "$HOME/.mrouter/runtime" || true
+          echo "[terminal] mrouter data seeded from ~/.9router"
+        fi
+      ' || true
+      # Build from source only when the source stamp changed (build output is snapshot-excluded).
+      if docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
+        cd "$HOME/mrouter-src" || exit 1
+        stamp=$(find src open-sse cli package.json package-lock.json -type f \( -name "*.js" -o -name "*.json" -o -name "*.mjs" -o -name "*.css" \) 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d" " -f1)
+        if [ -f .next/standalone/server.js ] && [ "$(cat .build-stamp 2>/dev/null)" = "$stamp" ]; then
+          echo "[terminal] mrouter build up to date (stamp match)"
+        else
+          echo "[terminal] mrouter: building from source"
+          timeout 900 npm install --no-audit --no-fund >/tmp/mrouter-build.log 2>&1 || { tail -5 /tmp/mrouter-build.log; exit 1; }
+          timeout 1800 npm run build >>/tmp/mrouter-build.log 2>&1 || { tail -5 /tmp/mrouter-build.log; exit 1; }
+          echo "$stamp" > .build-stamp
+        fi
+      '; then
+        docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
+          if command -v pgrep >/dev/null 2>&1 && pgrep -f "mrouter-src/.next/standalone/custom-server" >/dev/null 2>&1; then exit 0; fi
+          rm -f "$HOME/.mrouter/launcher.pid"
+          nohup bash -c "while :; do DATA_DIR=$HOME/.mrouter PORT=20131 HOSTNAME=127.0.0.1 node $HOME/mrouter-src/.next/standalone/custom-server.js --port 20131 >>/tmp/mrouter.log 2>&1; echo \"[terminal] mrouter exited; restarting in 2s\" >>/tmp/mrouter.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
+        '
+        local mrouter_up=0
+        for _ in $(seq 1 90); do
+          if docker exec -u "$CUSER" "$CNAME" curl -sS -m 2 -o /dev/null http://127.0.0.1:20131/ 2>/dev/null; then
+            mrouter_up=1; break
+          fi
+          sleep 1
+        done
+        if [ "$mrouter_up" = 1 ]; then
+          log "mrouter is running in the background (127.0.0.1:20131)"
+          [ -n "$router_gateway_ip" ] || router_gateway_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$CNAME" 2>/dev/null | awk '{print $1}')
+          docker cp "$here/router-gateway.js" "$CNAME:/tmp/router-gateway.js" >/dev/null
+          docker exec -u root "$CNAME" chmod 644 /tmp/router-gateway.js
+          local mrouter_upstream_key="" mrouter_db="" mkey_try
+          for mkey_try in $(seq 1 30); do
+            docker exec -u "$CUSER" "$CNAME" curl -s -m 3 -o /dev/null http://127.0.0.1:20131/v1/models 2>/dev/null || true
+            mrouter_db=""
+            [ -f "$STATE_DIR/persist/mrouter/db/data.sqlite" ] && mrouter_db="$STATE_DIR/persist/mrouter/db/data.sqlite"
+            [ -n "$mrouter_db" ] || mrouter_db=$($SUDO find "$STATE_DIR/persist/mrouter/db" -maxdepth 1 -name 'data.sqlite' -print -quit 2>/dev/null || true)
+            [ -n "$mrouter_db" ] || { sleep 2; continue; }
+            mrouter_upstream_key=$(ROUTER_UPSTREAM_KEY_NAME=gateway-mr $SUDO python3 "$here/router-upstream-key.py"               "$mrouter_db" "$STATE_DIR/persist/mrouter/machine-id" 2>/dev/null | tr -d '\r\n' | awk '{print $1}' || true)
+            case "$mrouter_upstream_key" in '') ;; *) [ "${#mrouter_upstream_key}" -ge 8 ] && break; mrouter_upstream_key="";; esac
+            sleep 2
+          done
+          if [ -n "$mrouter_db" ]; then
+            local mkey_e
+            for mkey_e in -wal -shm; do [ -f "$mrouter_db$mkey_e" ] && $SUDO chown 1000:1000 "$mrouter_db$mkey_e" 2>/dev/null || true; done
+          fi
+          if [ -n "$mrouter_upstream_key" ]; then log "mrouter gateway upstream key ready (dedicated gateway-mr key)"
+          else log "WARNING: dedicated mrouter gateway key unavailable; gateway will present no upstream key"; fi
+          export ROUTER_TOKEN="$TTYD_PASS" ROUTER_UPSTREAM_KEY="$mrouter_upstream_key"
+          docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" -e ROUTER_TOKEN             -e ROUTER_UPSTREAM_KEY             -e ROUTER_GATEWAY_PORT="$MROUTER_GATEWAY_PORT" -e ROUTER_UPSTREAM_PORT="$MROUTER_PORT"             "$CNAME" bash -lc 'while :; do node /tmp/router-gateway.js >>/tmp/router-gateway-mr.log 2>&1; echo "[router-gateway-mr] exited; restarting in 2s" >>/tmp/router-gateway-mr.log; sleep 2; done'
+          unset mrouter_upstream_key ROUTER_TOKEN ROUTER_UPSTREAM_KEY
+          if [ -n "$router_gateway_ip" ]; then
+            local mrouter_try=0
+            while [ "$mrouter_try" -lt 15 ]; do
+              if [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://$router_gateway_ip:$MROUTER_GATEWAY_PORT/healthz" || true)" = 200 ]; then
+                mrouter_gateway_ok=1; break
+              fi
+              mrouter_try=$((mrouter_try + 1)); sleep 1
+            done
+          fi
+          if [ "$mrouter_gateway_ok" = 1 ]; then
+            log "mrouter public gateway is up at /mr/v1/ (Bearer auth, 10-minute replay cache)"
+            local mgw_code
+            mgw_code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' -H 'X-Forwarded-For: 203.0.113.1' \
+              -H "Authorization: Bearer $TTYD_PASS" "http://$router_gateway_ip:$MROUTER_GATEWAY_PORT/v1/models" || true)
+            if [ "$mgw_code" = 200 ]; then log "mrouter gateway end-to-end check OK (/v1/models via gateway)"
+            else log "WARNING: mrouter gateway end-to-end check returned HTTP $mgw_code (see /tmp/router-gateway-mr.log and /tmp/mrouter.log inside the container)"; fi
+          else log "WARNING: mrouter gateway did not come up (see /tmp/router-gateway-mr.log inside the container)"; fi
+        else
+          log "WARNING: mrouter is not answering on 20131 yet; see /tmp/mrouter.log inside the container"
+        fi
+      else
+        log "WARNING: mrouter build failed; see /tmp/mrouter-build.log inside the container (9router /v1/ is unaffected)"
+      fi
+    else
+      log "WARNING: mrouter source not found in checkout; skipping mrouter (9router /v1/ is unaffected)"
+    fi
+  fi
 
   # OpenCode phone app: keep OpenTunnel as a fallback, but also expose the same API through the
   # fixed Cloudflare hostname below. The service listens on the container bridge (never a host
@@ -1016,7 +1128,7 @@ EOS
   # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>) are created/refreshed through the Cloudflare API on EVERY boot, so each
   # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
   local named_token="" named_url=""
-  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/router-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
+  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/router-url" "$WORK/mrouter-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
   if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
     if TTYD_PORT="$TTYD_PORT" bash "$here/cloudflare.sh" provision; then
       named_token="$(cat "$WORK/cf-named.token")"; named_url="https://$(cat "$WORK/cf-named.host")"
@@ -1152,6 +1264,36 @@ NGX
     cat > "$WORK/nginx-router.conf" <<'NGX'
     location = /v1 { auth_basic off; default_type text/plain; return 503 "9router gateway is unavailable\n"; }
     location /v1/ { auth_basic off; default_type text/plain; return 503 "9router gateway is unavailable\n"; }
+NGX
+  fi
+
+  # Mrouter's public endpoint: same Bearer-at-the-sidecar pattern as /v1/ above, under the
+  # /mr/ prefix (prefix stripped here; the gateway itself still serves plain /v1/).
+  if [ "$mrouter_gateway_ok" = 1 ]; then
+    cat > "$WORK/nginx-mrouter.conf" <<NGX
+    location = /mr/v1 { auth_basic off; return 308 /mr/v1/; }
+    location /mr/v1/ {
+      auth_basic off;
+      rewrite ^/mr(/v1/.*)\$ \$1 break;
+      proxy_pass http://$router_gateway_ip:$MROUTER_GATEWAY_PORT;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Connection "";
+      proxy_ignore_client_abort on;
+      proxy_request_buffering on;
+      proxy_buffering off;
+      client_max_body_size 32m;
+      proxy_read_timeout 900s;
+      proxy_send_timeout 900s;
+    }
+NGX
+  else
+    cat > "$WORK/nginx-mrouter.conf" <<'NGX'
+    location = /mr/v1 { auth_basic off; default_type text/plain; return 503 "mrouter gateway is unavailable\n"; }
+    location /mr/v1/ { auth_basic off; default_type text/plain; return 503 "mrouter gateway is unavailable\n"; }
 NGX
   fi
 
@@ -1303,6 +1445,7 @@ $files_route
     include $WORK/nginx-slots.conf;
     include $WORK/nginx-opencode.conf;
     include $WORK/nginx-router.conf;
+    include $WORK/nginx-mrouter.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     # Absolute URLs inside a proxied app land here.  browser-server.js only accepts them when the
@@ -1347,6 +1490,7 @@ $files_route
     }
     include $WORK/nginx-opencode.conf;
     include $WORK/nginx-router.conf;
+    include $WORK/nginx-mrouter.conf;
     include $WORK/nginx-browser.conf;
     include $WORK/nginx-desktop.conf;
     location = /ws {
@@ -1523,6 +1667,10 @@ NGX
   if [ "$router_gateway_ok" = 1 ] && [ -n "$url" ]; then
     printf '%s/v1' "$url" > "$WORK/router-url"
     log "9router OpenAI-compatible endpoint: $url/v1 (Bearer TTYD_PASS)"
+  fi
+  if [ "$mrouter_gateway_ok" = 1 ] && [ -n "$url" ]; then
+    printf '%s/mr/v1' "$url" > "$WORK/mrouter-url"
+    log "Mrouter OpenAI-compatible endpoint: $url/mr/v1 (Bearer TTYD_PASS)"
   fi
 
   # Telegram management bot (static Rust binary, long polling, admin-only). It sends the links to

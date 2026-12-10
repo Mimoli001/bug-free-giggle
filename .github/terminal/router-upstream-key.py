@@ -8,7 +8,7 @@ committed to this repository or printed by boot logs.
 
 Usage: router-upstream-key.py <data.sqlite> [machine-id-file]
 Prints the key on stdout, or nothing when the database/schema is not usable yet. Idempotent:
-an existing active key named "gateway-public" is reused as-is. The database is opened read-write
+an existing active key named "gateway-public" (or $ROUTER_UPSTREAM_KEY_NAME) is reused as-is. The database is opened read-write
 without creating it, and select+insert run under BEGIN IMMEDIATE so concurrent callers cannot
 both create a key. Diagnostics on stderr never contain the key.
 """
@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-KEY_NAME = "gateway-public"
+KEY_NAME = os.environ.get("ROUTER_UPSTREAM_KEY_NAME") or "gateway-public"
 REQUIRED_COLUMNS = {"id", "key", "name", "machineId", "isActive", "createdAt", "accessRestricted", "accessAllow"}
 
 
