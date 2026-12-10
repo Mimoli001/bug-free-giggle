@@ -781,9 +781,18 @@ boot() {
   # Bearer TTYD_PASS and presenting a dedicated "gateway-mr" upstream key provisioned in
   # Mrouter's own database (same style as gateway-public for 9router). Fail-open: any failure
   # here only disables /mr/v1/, never the existing 9router /v1/.
-  if [ -n "${TTYD_PASS:-}" ] && [ -d "$here/../../mrouter" ]; then
-    local mrouter_src_host="$here/.."
-    if docker cp "$mrouter_src_host/mrouter" "$CNAME:/home/$CUSER/mrouter-src" >/dev/null 2>&1; then
+  if [ -n "${TTYD_PASS:-}" ]; then
+    # $here is <repo>/.github/terminal, so the repo root is two levels up.
+    # (A wrong level here silently skips Mrouter: the cp target does not exist.)
+    local mrouter_src_host="$here/../.." mrouter_copied=0
+    if [ -d "$mrouter_src_host/mrouter" ] && docker cp "$mrouter_src_host/mrouter" "$CNAME:/home/$CUSER/mrouter-src" >/dev/null 2>&1; then
+      mrouter_copied=1
+    elif docker exec -u "$CUSER" "$CNAME" test -d /workspaces/bug-free-giggle/mrouter; then
+      # Fallback: snapshot-persisted checkout already inside the container.
+      docker exec -u "$CUSER" "$CNAME" bash -lc 'ln -sfn /workspaces/bug-free-giggle/mrouter "$HOME/mrouter-src"'
+      mrouter_copied=1
+    fi
+    if [ "$mrouter_copied" = 1 ]; then
       # Seed ~/.mrouter from ~/.9router on first boot (settings, keys, catalogs, runtime deps),
       # using an online SQLite backup so the live 9router DB is never copied inconsistently.
       docker exec -u "$CUSER" "$CNAME" bash -lc '
