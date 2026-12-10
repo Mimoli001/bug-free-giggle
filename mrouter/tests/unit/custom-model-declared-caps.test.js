@@ -5,6 +5,9 @@
 // had its images stripped before reaching the user's own endpoint.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Mrouter fork: allow all model prefixes in this upstream-behavior test.
+process.env.MROUTER_ONLY_PROVIDERS = "";
+
 const db = vi.hoisted(() => ({
   getCustomModels: vi.fn(async () => []),
   getProviderNodes: vi.fn(async () => []),

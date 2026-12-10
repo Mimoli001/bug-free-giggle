@@ -48,9 +48,11 @@ async function normalizeProxyPoolId(proxyPoolId) {
 }
 
 // GET /api/providers - List all connections
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
+
 export async function GET() {
   try {
-    const connections = await getProviderConnections();
+    const connections = (await getProviderConnections()).filter((c) => isForkAllowedProvider(c.provider));
 
     // Build nodeNameMap for compatible providers (id → name)
     let nodeNameMap = {};

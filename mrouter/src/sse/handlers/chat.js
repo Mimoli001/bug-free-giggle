@@ -108,6 +108,17 @@ export async function handleChat(request, clientRawRequest = null) {
   const requiredCapabilities = detectRequiredCapabilities(body);
 
   // Check if model is a combo (has multiple models with fallback)
+  // Mrouter fork: only opencode + qoder may be routed (forkGuard). Reject before
+  // combo expansion/credentials so no other provider's upstream is ever called.
+  if (modelStr.includes("/")) {
+    const { providerIdFromAlias, isForkAllowedProvider } = await import("open-sse/services/forkGuard.js");
+    const provider = providerIdFromAlias(modelStr.slice(0, modelStr.indexOf("/")));
+    if (!isForkAllowedProvider(provider)) {
+      log.warn("AUTH", `[Mrouter] provider "${provider}" is disabled in this fork`);
+      return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (only opencode + qoder)`);
+    }
+  }
+
   const comboModels = await getComboModels(modelStr);
   if (comboModels) {
     // Check for combo-specific strategy first, fallback to global

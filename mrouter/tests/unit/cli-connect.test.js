@@ -372,7 +372,7 @@ describe("connect run()", () => {
   };
   const expectedEnvPath = () => (process.platform === "win32"
     ? path.join(home, "AppData", "Roaming", "9router", "connect.env")
-    : path.join(home, ".9router", "connect.env"));
+    : path.join(home, ".mrouter", "connect.env"));
 
   it("--save stores the password (mode 600) bound to the server, and later runs reuse it", async () => {
     isolateDataDir();

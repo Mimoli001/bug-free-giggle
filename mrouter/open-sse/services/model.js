@@ -1,4 +1,5 @@
 import REGISTRY from "../providers/registry/index.js";
+import { isForkAllowedProvider } from "./forkGuard.js";
 
 // Alias→id derived from registry single-source: id→id, alias→id, aliases[]→id.
 // Media-only providers without a registry transport entry keep explicit aliases here.
@@ -42,6 +43,13 @@ export function parseModel(modelStr) {
     const providerOrAlias = modelStr.slice(0, firstSlash);
     const model = modelStr.slice(firstSlash + 1);
     const provider = resolveProviderAlias(providerOrAlias);
+    // Mrouter fork: only opencode + qoder may be routed (see forkGuard).
+    if (!isForkAllowedProvider(provider)) {
+      const err = new Error(`[Mrouter] provider "${provider}" is disabled in this fork (only opencode + qoder)`);
+      err.status = 403;
+      err.provider = provider;
+      throw err;
+    }
     return { provider, model, isAlias: false, providerAlias: providerOrAlias };
   }
 

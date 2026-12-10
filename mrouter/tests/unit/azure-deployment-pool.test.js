@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AzureExecutor } from "../../open-sse/executors/azure.js";
 import { parseAzureDeploymentNames } from "../../open-sse/providers/azureDeployment.js";
 
+// Mrouter fork: allow all model prefixes in this upstream-behavior test.
+process.env.MROUTER_ONLY_PROVIDERS = "";
+
 const db = vi.hoisted(() => ({
   getProviderConnections: vi.fn(),
   getCombos: vi.fn(async () => []),

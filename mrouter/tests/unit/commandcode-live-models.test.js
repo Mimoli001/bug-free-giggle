@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 
+// Mrouter fork: allow all model prefixes in this upstream-behavior test.
+process.env.MROUTER_ONLY_PROVIDERS = "";
+
 const CATALOG_URL = "https://api.commandcode.ai/provider/v1/models?view=client";
 
 const stub = vi.hoisted(() => ({ mode: "ok", calls: [] }));

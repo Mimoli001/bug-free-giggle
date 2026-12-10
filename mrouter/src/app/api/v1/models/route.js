@@ -361,6 +361,16 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
   };
 }
 
+// Mrouter fork restriction: only opencode + qoder are exposed (see forkGuard).
+// Data is untouched; this filter is the source-level guarantee so no other
+// provider's models can leak into /v1/models (including dynamic no-auth free
+// providers such as mmf/).
+import { isForkAllowedProvider, providerIdFromAlias } from "open-sse/services/forkGuard.js";
+
+export function isForkAllowedModel(id) {
+  return isForkAllowedProvider(providerIdFromAlias(String(id || "").split("/")[0]));
+}
+
 /**
  * Build OpenAI-format models list filtered by service kinds.
  * @param {string[]} kindFilter - List of service kinds to include (e.g. ["llm"], ["webSearch","webFetch"]).
@@ -698,7 +708,7 @@ export async function buildModelsList(kindFilter, options = {}) {
     dedupedModels.push(model);
   }
 
-  return dedupedModels;
+  return dedupedModels.filter((model) => isForkAllowedModel(model.id));
 }
 
 /**

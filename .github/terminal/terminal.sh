@@ -804,6 +804,8 @@ src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
           echo "[terminal] mrouter data seeded from ~/.9router"
         fi
       ' || true
+      # Provider restriction is enforced in the fork source (open-sse/services/forkGuard.js),
+      # NOT by mutating the DB: Mrouter's data stays intact, only listing/routing is limited.
       # Build from source only when the source stamp changed (build output is snapshot-excluded).
       if docker exec -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
         cd "$HOME/mrouter-src" || exit 1

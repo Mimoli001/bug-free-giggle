@@ -81,3 +81,12 @@ this fork they are read from the environment instead
 (`MROUTER_GOOGLE_CLIENT_ID/SECRET`, `MROUTER_ANTIGRAVITY_CLIENT_ID/SECRET`);
 empty means those OAuth providers are disabled until set. The baseline
 snapshot was regenerated accordingly.
+
+## Provider restriction (opencode + qoder only)
+
+`open-sse/services/forkGuard.js` gates this fork to the OpenCode free lane
+and Qoder: `/v1/models` only lists `oc/*` and `qd/*`, `parseModel` rejects any
+other provider before credentials lookup or upstream calls, and the dashboard
+providers listing shows only those two. The DB keeps all providers (read-only
+data), and 9router is untouched. Override with `MROUTER_ONLY_PROVIDERS`
+(comma-separated ids; empty string disables the guard).
