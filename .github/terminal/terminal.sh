@@ -786,6 +786,10 @@ boot() {
     # (A wrong level here silently skips Mrouter: the cp target does not exist.)
     local mrouter_src_host="$here/../.." mrouter_copied=0
     if [ -d "$mrouter_src_host/mrouter" ] && docker cp "$mrouter_src_host/mrouter" "$CNAME:/home/$CUSER/mrouter-src" >/dev/null 2>&1; then
+      # docker cp preserves the runner checkout owners (e.g. uid 1001), which are read-only
+      # for $CUSER (uid 1000) inside the container: the build below then dies with EACCES
+      # on `mkdir node_modules`. Hand the copied tree to $CUSER before building.
+      docker exec -u root "$CNAME" chown -R "$CUSER:$CUSER" "/home/$CUSER/mrouter-src" >/dev/null 2>&1 || true
       mrouter_copied=1
     elif docker exec -u "$CUSER" "$CNAME" test -d /workspaces/bug-free-giggle/mrouter; then
       # Fallback: snapshot-persisted checkout already inside the container.
