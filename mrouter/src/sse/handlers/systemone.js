@@ -7,6 +7,7 @@ import {
 } from "../services/auth.js";
 import { getSettings, getCustomModels } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
 import { getKeyAccessContext, enforceKeyAccessResolved } from "../services/keyAccess.js";
 import { handleSystemoneCore, validateSystemonePayload } from "open-sse/handlers/systemoneCore.js";
 import REGISTRY from "open-sse/providers/registry/index.js";
@@ -66,13 +67,22 @@ export async function handleSystemone(request) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: state");
   }
 
-  const modelInfo = await getModelInfo(modelStr);
+  let modelInfo;
+  try {
+    modelInfo = await getModelInfo(modelStr);
+  } catch (err) {
+    if (err?.status === HTTP_STATUS.FORBIDDEN) return errorResponse(HTTP_STATUS.FORBIDDEN, err.message);
+    throw err;
+  }
   if (!modelInfo.provider) {
     log.warn("SYSTEMONE", "Invalid model format", { model: modelStr });
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
 
   const { provider, model } = modelInfo;
+  if (!isForkAllowedProvider(provider)) {
+    return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
+  }
 
   // Resolve optional custom-model upstreamModelId (e.g. Cloudflare decision models registered via /api/models/custom).
   let customUpstreamModelId = null;

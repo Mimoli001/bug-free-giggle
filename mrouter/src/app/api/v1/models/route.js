@@ -361,7 +361,7 @@ function comboSeatLimits(combo, combosByName, visiting = new Set()) {
   };
 }
 
-// Mrouter fork restriction: only opencode + qoder are exposed (see forkGuard).
+// Mrouter fork restriction: only allowlisted providers are exposed (see forkGuard).
 // Data is untouched; this filter is the source-level guarantee so no other
 // provider's models can leak into /v1/models (including dynamic no-auth free
 // providers such as mmf/).
@@ -381,9 +381,11 @@ export async function buildModelsList(kindFilter, options = {}) {
   // cross-instance recursive loops.
   const skipDynamicFetch = options.skipDynamicFetch === true;
   let connections = [];
+  let rawConnectionCount = 0;
   try {
     connections = await getProviderConnections();
     connections = connections.filter(c => c.isActive !== false);
+    rawConnectionCount = connections.length;
     // Mrouter fork: OpenCode-only — only allowlisted providers are enumerated
     // here (connections themselves are untouched in the DB).
     connections = connections.filter(c => isForkAllowedProvider(c.provider));
@@ -470,7 +472,12 @@ export async function buildModelsList(kindFilter, options = {}) {
     models.push(entry);
   }
 
-  if (connections.length === 0) {
+  // Decide the static fallback on the RAW connection count (before the fork
+  // filter): with a seeded DB the fork filter can empty the list while the
+  // virtual noAuth opencode connection still belongs in the normal branch,
+  // where its live resolver (zen free catalog) runs. Using the filtered
+  // length here silently pinned /v1/models to the static registry subset.
+  if (rawConnectionCount === 0) {
     // DB unavailable -> return static models, filtered by per-model kind
     for (const [alias, providerModels] of Object.entries(PROVIDER_MODELS)) {
       const providerId = ALIAS_TO_PROVIDER_ID[alias] || alias;

@@ -82,7 +82,7 @@ this fork they are read from the environment instead
 empty means those OAuth providers are disabled until set. The baseline
 snapshot was regenerated accordingly.
 
-## Provider restriction (opencode + qoder only)
+## Provider restriction (OpenCode-only)
 
 `open-sse/services/forkGuard.js` makes this fork **OpenCode-only**:
 `/v1/models` lists only `oc/*`, `parseModel` rejects any other provider before

@@ -10,6 +10,7 @@ import {
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
@@ -108,7 +109,7 @@ export async function handleChat(request, clientRawRequest = null) {
   const requiredCapabilities = detectRequiredCapabilities(body);
 
   // Check if model is a combo (has multiple models with fallback)
-  // Mrouter fork: only opencode + qoder may be routed (forkGuard). Reject before
+  // Mrouter fork: only allowlisted providers may be routed (forkGuard). Reject before
   // combo expansion/credentials so no other provider's upstream is ever called.
   if (modelStr.includes("/")) {
     const { providerIdFromAlias, isForkAllowedProvider } = await import("open-sse/services/forkGuard.js");
@@ -203,7 +204,13 @@ export async function handleChat(request, clientRawRequest = null) {
  * Handle single model chat request
  */
 async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
-  const modelInfo = await getModelInfo(modelStr);
+  let modelInfo;
+  try {
+    modelInfo = await getModelInfo(modelStr);
+  } catch (err) {
+    if (err?.status === HTTP_STATUS.FORBIDDEN) return errorResponse(HTTP_STATUS.FORBIDDEN, err.message);
+    throw err;
+  }
 
   // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {
@@ -276,6 +283,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+
+  // Mrouter fork: bare-name/alias/combo resolution must not route to a disabled provider.
+  if (!isForkAllowedProvider(provider)) {
+    return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
+  }
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 

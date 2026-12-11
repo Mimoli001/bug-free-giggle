@@ -7,6 +7,7 @@ import {
 } from "../services/auth.js";
 import { getSettings, getProviderConnectionById } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
 import { getKeyAccessContext, enforceKeyAccessResolved } from "../services/keyAccess.js";
 import { handleVideoProxyCore, getVideoConfig, sanitizeSecrets } from "open-sse/handlers/videoCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
@@ -82,9 +83,18 @@ async function resolveVideoProvider(parsedBody) {
   if (!parsedBody?.model) return { provider: DEFAULT_VIDEO_PROVIDER, model: null };
 
   const modelStr = String(parsedBody.model);
-  const modelInfo = await getModelInfo(modelStr);
+  let modelInfo;
+  try {
+    modelInfo = await getModelInfo(modelStr);
+  } catch (err) {
+    if (err?.status === HTTP_STATUS.FORBIDDEN) return { error: errorResponse(HTTP_STATUS.FORBIDDEN, err.message) };
+    throw err;
+  }
   if (!modelInfo.provider) {
     return { error: errorResponse(HTTP_STATUS.BAD_REQUEST, "Combos are not supported for video generation") };
+  }
+  if (!isForkAllowedProvider(modelInfo.provider)) {
+    return { error: errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${modelInfo.provider}" is disabled in this fork (OpenCode-only)`) };
   }
   if (!getVideoConfig(modelInfo.provider)) {
     // Bare model ids (no explicit "provider/" prefix) fall back to the default

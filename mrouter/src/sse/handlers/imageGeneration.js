@@ -7,6 +7,7 @@ import {
 } from "../services/auth.js";
 import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
 import { getKeyAccessContext, enforceKeyAccess } from "../services/keyAccess.js";
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
@@ -95,10 +96,19 @@ export async function handleImageGeneration(request) {
 }
 
 async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint } = {}) {
-  const modelInfo = await getModelInfo(modelStr);
+  let modelInfo;
+  try {
+    modelInfo = await getModelInfo(modelStr);
+  } catch (err) {
+    if (err?.status === HTTP_STATUS.FORBIDDEN) return errorResponse(HTTP_STATUS.FORBIDDEN, err.message);
+    throw err;
+  }
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (!isForkAllowedProvider(provider)) {
+    return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
+  }
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {

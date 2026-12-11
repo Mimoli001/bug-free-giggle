@@ -30,6 +30,20 @@ export function resolveProviderAlias(aliasOrId) {
 }
 
 /**
+ * Mrouter fork: reject a resolved provider outside the allowlist.
+ * parseModel throws for explicit "alias/model" strings; bare-name resolution
+ * (DB model aliases / prefix inference in getModelInfoCore) must be checked
+ * too, or a bare id like "gemini-..." would route to a disabled provider.
+ */
+export function assertForkAllowedProvider(provider) {
+  if (!provider || isForkAllowedProvider(provider)) return;
+  const err = new Error(`[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
+  err.status = 403;
+  err.provider = provider;
+  throw err;
+}
+
+/**
  * Parse model string: "alias/model" or "provider/model" or just alias
  */
 export function parseModel(modelStr) {
@@ -43,9 +57,9 @@ export function parseModel(modelStr) {
     const providerOrAlias = modelStr.slice(0, firstSlash);
     const model = modelStr.slice(firstSlash + 1);
     const provider = resolveProviderAlias(providerOrAlias);
-    // Mrouter fork: only opencode + qoder may be routed (see forkGuard).
+    // Mrouter fork: only allowlisted providers may be routed (see forkGuard).
     if (!isForkAllowedProvider(provider)) {
-      const err = new Error(`[Mrouter] provider "${provider}" is disabled in this fork (only opencode + qoder)`);
+      const err = new Error(`[Mrouter] provider "${provider}" is disabled in this fork (OpenCode-only)`);
       err.status = 403;
       err.provider = provider;
       throw err;
@@ -120,12 +134,15 @@ export async function getModelInfoCore(modelStr, aliasesOrGetter) {
     resolveModelAliasFromMap(parsed.model, aliases) ||
     resolveModelAliasFromMap(parsed.model, BUILTIN_MODEL_ALIASES);
   if (resolved) {
+    assertForkAllowedProvider(resolved.provider);
     return resolved;
   }
 
   // Fallback: infer provider from model name prefix
+  const inferredProvider = inferProviderFromModelName(parsed.model);
+  assertForkAllowedProvider(inferredProvider);
   return {
-    provider: inferProviderFromModelName(parsed.model),
+    provider: inferredProvider,
     model: parsed.model,
   };
 }

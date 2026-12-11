@@ -8,6 +8,7 @@ import {
 import { getSettings, getCombos } from "@/lib/localDb";
 import { AI_PROVIDERS, resolveProviderId } from "@/shared/constants/providers.js";
 import { handleSearchCore } from "open-sse/handlers/search/index.js";
+import { isForkAllowedProvider } from "open-sse/services/forkGuard.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
@@ -104,6 +105,9 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
   if (!resolvedProvider) {
     log.warn("SEARCH", "Unknown provider", { provider: providerInput });
     return errorResponse(HTTP_STATUS.BAD_REQUEST, `Unknown provider: ${providerInput}`);
+  }
+  if (!isForkAllowedProvider(providerId)) {
+    return errorResponse(HTTP_STATUS.FORBIDDEN, `[Mrouter] provider "${providerId}" is disabled in this fork (OpenCode-only)`);
   }
 
   const providerConfig = resolvedProvider.searchConfig;
