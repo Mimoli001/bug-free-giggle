@@ -316,6 +316,11 @@ body.tab-dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
              stroke-linejoin="round"><rect x="1.6" y="2.2" width="12.8" height="9.2" rx="1.2"/>
           <path d="M5.2 13.8h5.6M8 11.4v2.4" stroke-linecap="round"/></svg></a>
+      <a class="ib" id="bOpencodeWeb" href="https://opencode.invalid/" target="_blank" rel="noopener"
+         title="OpenCode web UI" aria-label="OpenCode web UI" hidden>
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
+             stroke-linecap="round" stroke-linejoin="round"><rect x="1.6" y="2.8" width="12.8" height="9.2" rx="1.5"/>
+        <path class="ac" d="M6.2 5.4 4 7.4l2.2 2M9.8 5.4 12 7.4l-2.2 2"/></svg></a>
       <a class="ib" id="bFiles" href="/files/" target="_blank" rel="noopener"
          title="File explorer" aria-label="File explorer">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
@@ -1727,6 +1732,8 @@ async function loadInfo() {
       fixed = !!j.fixed;
       liveUrl = typeof j.live === "string" ? j.live : "";
       $("#bDesktop").hidden = !j.desktop;
+      const ocw = typeof j.opencode_web === "string" ? j.opencode_web : "";
+      if (ocw.startsWith("https://")) { const a = $("#bOpencodeWeb"); a.href = ocw; a.hidden = false; }
     }
   } catch (e) {}
 }

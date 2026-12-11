@@ -14,6 +14,8 @@
 #                     or at https://linux<N>.<CF_DOMAIN> when the N secret below is set.
 #                     Token permissions: Account>Cloudflare Tunnel>Edit, Zone>DNS>Edit, Zone>Zone>Read.
 #                     (A Global API Key also works if you additionally set the CF_EMAIL secret.)
+#                     The same token also provisions opencode.<host> (e.g. opencode.linux2.mezd.ir)
+#                     on the same tunnel for the OpenCode web UI; no extra permissions are needed.
 #   CF_DOMAIN         fixed to mezd.ir in this repository (no secret or variable needed)
 #   CF_SUBDOMAIN      (optional repo variable) default "linux"
 #   N                 (optional secret) digits only. When set, the fixed host becomes linux<N>.<CF_DOMAIN>
@@ -38,6 +40,9 @@
 # The OpenCode phone app can also connect manually to https://linux.mezd.ir with username "dev"
 # (or "opencode") and the TTYD_PASS password. nginx routes /api and /auth to the container's
 # OpenCode service; no password is stored in this repository. This requires TTYD_PASS.
+# The official OpenCode web UI (served by that same service) is available on its own origin at
+# https://opencode.linux.mezd.ir (opencode.linux<N>.mezd.ir when N is set), behind the same
+# nginx Basic gate; see OPENCODE-WEB.md at the repository root.
 # nginx reuses ordinary OpenCode upstream connections without changing SSE/WebSocket behaviour, and
 # tunnel.sh restarts the fixed named cloudflared tunnel after a fatal exit (protocol stays http2).
 # 9router is available as an OpenAI-compatible API at https://linux.mezd.ir/v1 with Bearer
@@ -174,6 +179,7 @@ jobs:
           url="$(cat "$RUNNER_TEMP/state-work/public-url" 2>/dev/null || true)"
           quick="$(cat "$RUNNER_TEMP/state-work/quick-url" 2>/dev/null || true)"
           opencode_url="$(cat "$RUNNER_TEMP/state-work/opencode-url" 2>/dev/null || true)"
+          opencode_web_url="$(cat "$RUNNER_TEMP/state-work/opencode-web-url" 2>/dev/null || true)"
           router_url="$(cat "$RUNNER_TEMP/state-work/router-url" 2>/dev/null || true)"
           mrouter_url="$(cat "$RUNNER_TEMP/state-work/mrouter-url" 2>/dev/null || true)"
           if [ -z "$url" ]; then
@@ -200,6 +206,13 @@ jobs:
                 echo "Server address: \`$opencode_url\`"
                 echo "Username: \`dev\` (the official app's fixed \`opencode\` username is also accepted)"
                 echo "Password: the same \`TTYD_PASS\` secret used by this page"
+              fi
+              if [ -n "$opencode_web_url" ]; then
+                echo
+                echo "### OpenCode web UI"
+                echo "[Open OpenCode Web]($opencode_web_url)"
+                echo "Browser login: username \`dev\` (or \`opencode\`), password: the same \`TTYD_PASS\` secret."
+                echo "Or, from a terminal here, mint a one-time pairing link for it: \`opencode pair --url $opencode_web_url\`"
               fi
               if [ -n "$router_url" ]; then
                 echo

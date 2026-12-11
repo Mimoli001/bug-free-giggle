@@ -2,7 +2,9 @@
 # Creates / reuses a Cloudflare named tunnel through the Cloudflare API and points
 # <CF_SUBDOMAIN>.<CF_DOMAIN> (default: linux.<domain>; linux<N>.<domain> when the N secret is set)
 # at it. Idempotent: it runs on EVERY boot, so a fresh runner always re-attaches the same hostname
-# to the new session.
+# to the new session. The same tunnel also serves opencode.<host> (the OpenCode web UI):
+# a second ingress rule to the same nginx origin plus a second proxied CNAME, both
+# (re)created here on every boot. No extra token permissions are needed.
 #
 # Usage: bash cloudflare.sh provision
 # Inputs (env):
@@ -17,7 +19,8 @@
 #                 digits only (after trimming surrounding whitespace) fails this script, so the run
 #                 falls back to a temporary tunnel (no fixed domain).
 #   TTYD_PORT     local origin port that nginx listens on (default 7690)
-# Output files in $WORK: cf-named.token (tunnel run token, mode 600) and cf-named.host
+# Output files in $WORK: cf-named.token (tunnel run token, mode 600), cf-named.host and
+# cf-opencode.host (opencode.<host>, the OpenCode web UI hostname on the same tunnel)
 #
 # Token permissions (create at dash.cloudflare.com > My Profile > API Tokens > Custom token):
 #   Account · Cloudflare Tunnel · Edit
@@ -123,7 +126,13 @@ if [ -n "$NVAL" ] || [ "$DOMAIN" = "$ZONE_NAME" ]; then
 else
   HOST="$DOMAIN"
 fi
-log "zone $ZONE_NAME found, hostname will be $HOST"
+# The OpenCode web UI gets its own hostname on the same tunnel/origin: terminal.sh adds a
+# dedicated nginx server{} for it (the web UI uses absolute /api and /_assets paths, so it
+# cannot live under a path prefix on the main host). Fixed "opencode" label.
+OC_HOST="opencode.$HOST"
+printf %s "$OC_HOST" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
+  || die "invalid OpenCode web hostname: $OC_HOST"
+log "zone $ZONE_NAME found, hostname will be $HOST (OpenCode web: $OC_HOST)"
 
 # ---- 2. find or create the tunnel (remotely managed => ingress is set through the API)
 TNAME="gha-terminal-$(printf %s "$HOST" | tr . -)"
@@ -149,59 +158,64 @@ fi
 [ -n "$TUNNEL_TOKEN" ] && [ "$TUNNEL_TOKEN" != null ] || die "empty tunnel token returned by Cloudflare"
 echo "::add-mask::$TUNNEL_TOKEN"
 
-# ---- 3. ingress: the single hostname serves terminal, /files, /browser and /desktop (nginx routes by path)
-cfg=$(jq -nc --arg h "$HOST" --arg s "http://127.0.0.1:$ORIGIN_PORT" \
-  '{config:{ingress:[{hostname:$h,service:$s,originRequest:{}},{service:"http_status:404"}]}}')
+# ---- 3. ingress: the main hostname serves terminal, /files, /browser and /desktop (nginx routes
+# by path); the opencode.<host> hostname serves the OpenCode web UI (nginx routes by Host to the
+# same OpenCode service that powers the TUI). Both point at the one nginx origin.
+cfg=$(jq -nc --arg h "$HOST" --arg oh "$OC_HOST" --arg s "http://127.0.0.1:$ORIGIN_PORT" \
+  '{config:{ingress:[{hostname:$h,service:$s,originRequest:{}},{hostname:$oh,service:$s,originRequest:{}},{service:"http_status:404"}]}}')
 cf PUT "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" --data "$cfg" >/dev/null \
   || die "cannot set the tunnel ingress"
-log "ingress set: $HOST -> http://127.0.0.1:$ORIGIN_PORT"
+log "ingress set: $HOST and $OC_HOST -> http://127.0.0.1:$ORIGIN_PORT"
 
-# ---- 4. DNS: proxied CNAME  host -> <tunnel-id>.cfargotunnel.com
+# ---- 4. DNS: proxied CNAMEs  host -> <tunnel-id>.cfargotunnel.com (main host, then the web host)
 TARGET="$TUNNEL_ID.cfargotunnel.com"
-have=""
-# Collect ALL pages first, mutate afterwards: deleting while paging shifts offsets and can
-# skip records on later pages.
-records=""
-page=1
-while :; do
-  r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$(urienc "$HOST")&per_page=100&page=$page") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
-  count=$(printf %s "$r" | jq -r '.result | length' 2>/dev/null || echo 0)
-  records="${records}$(printf %s "$r" | jq -r '.result[] | [.id,.type,.content,(.proxied|tostring)] | @tsv')
+ensure_cname() {  # $1 = hostname to (re)point at $TARGET; idempotent, also clears conflicts
+  local host="$1" have="" records="" page=1 r count rid rtype rcontent rproxied
+  # Collect ALL pages first, mutate afterwards: deleting while paging shifts offsets and can
+  # skip records on later pages.
+  while :; do
+    r=$(cf GET "/zones/$ZONE_ID/dns_records?name=$(urienc "$host")&per_page=100&page=$page") || die "cannot read DNS records (token needs Zone:DNS:Edit)"
+    count=$(printf %s "$r" | jq -r '.result | length' 2>/dev/null || echo 0)
+    records="${records}$(printf %s "$r" | jq -r '.result[] | [.id,.type,.content,(.proxied|tostring)] | @tsv')
 "
-  [ "$count" -lt 100 ] && break
-  page=$((page + 1))
-  [ "$page" -le 20 ] || break
-done
-while IFS=$'\t' read -r rid rtype rcontent rproxied; do
-  [ -n "$rid" ] || continue
-  if [ "$rtype" = CNAME ] && [ -z "$have" ]; then
-    have=1
-    if [ "$rcontent" != "$TARGET" ] || [ "$rproxied" != true ]; then
-      cf PATCH "/zones/$ZONE_ID/dns_records/$rid" --data "$(jq -nc --arg c "$TARGET" '{content:$c,proxied:true}')" >/dev/null \
-        || die "cannot update the CNAME for $HOST"
-      log "DNS CNAME updated"
-    else log "DNS CNAME already correct"; fi
-  elif [ "$rtype" != CNAME ]; then
-    # A CNAME cannot coexist with ANY other record type on this (script-managed) hostname;
-    # leaving e.g. a TXT behind would make the create below fail opaquely.
-    cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the conflicting $rtype record on $HOST"
-    log "removed conflicting $rtype record on $HOST"
-  else
-    # duplicate CNAME beyond the first
-    cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the duplicate CNAME on $HOST"
-    log "removed duplicate CNAME record on $HOST"
-  fi
-done <<EOF
+    [ "$count" -lt 100 ] && break
+    page=$((page + 1))
+    [ "$page" -le 20 ] || break
+  done
+  while IFS=$'\t' read -r rid rtype rcontent rproxied; do
+    [ -n "$rid" ] || continue
+    if [ "$rtype" = CNAME ] && [ -z "$have" ]; then
+      have=1
+      if [ "$rcontent" != "$TARGET" ] || [ "$rproxied" != true ]; then
+        cf PATCH "/zones/$ZONE_ID/dns_records/$rid" --data "$(jq -nc --arg c "$TARGET" '{content:$c,proxied:true}')" >/dev/null \
+          || die "cannot update the CNAME for $host"
+        log "DNS CNAME $host updated"
+      else log "DNS CNAME $host already correct"; fi
+    elif [ "$rtype" != CNAME ]; then
+      # A CNAME cannot coexist with ANY other record type on this (script-managed) hostname;
+      # leaving e.g. a TXT behind would make the create below fail opaquely.
+      cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the conflicting $rtype record on $host"
+      log "removed conflicting $rtype record on $host"
+    else
+      # duplicate CNAME beyond the first
+      cf DELETE "/zones/$ZONE_ID/dns_records/$rid" >/dev/null || die "cannot remove the duplicate CNAME on $host"
+      log "removed duplicate CNAME record on $host"
+    fi
+  done <<EOF
 $records
 EOF
-if [ -z "$have" ]; then
-  cf POST "/zones/$ZONE_ID/dns_records" \
-    --data "$(jq -nc --arg n "$HOST" --arg c "$TARGET" '{type:"CNAME",name:$n,content:$c,proxied:true,ttl:1,comment:"managed by terminal workflow"}')" >/dev/null \
-    || die "cannot create the CNAME for $HOST"
-  log "DNS CNAME created"
-fi
+  if [ -z "$have" ]; then
+    cf POST "/zones/$ZONE_ID/dns_records" \
+      --data "$(jq -nc --arg n "$host" --arg c "$TARGET" '{type:"CNAME",name:$n,content:$c,proxied:true,ttl:1,comment:"managed by terminal workflow"}')" >/dev/null \
+      || die "cannot create the CNAME for $host"
+    log "DNS CNAME $host created"
+  fi
+}
+ensure_cname "$HOST"
+ensure_cname "$OC_HOST"
 
 umask 077
 printf %s "$TUNNEL_TOKEN" > "$WORK/cf-named.token"
 printf %s "$HOST" > "$WORK/cf-named.host"
-log "ready: https://$HOST"
+printf %s "$OC_HOST" > "$WORK/cf-opencode.host"
+log "ready: https://$HOST (OpenCode web: https://$OC_HOST)"
