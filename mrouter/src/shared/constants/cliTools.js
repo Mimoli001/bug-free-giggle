@@ -99,7 +99,7 @@ export const CLI_TOOLS = {
     id: "claude",
     name: "Claude Code",
     image: "/providers/claude.png",
-    color: "#D97757",
+    color: "#1D4ED8",
     description: "Anthropic Claude Code CLI",
     configType: "env",
     envVars: {
@@ -167,7 +167,7 @@ export const CLI_TOOLS = {
     id: "opencode",
     name: "OpenCode",
     image: "/providers/opencode.png",
-    color: "#E87040",
+    color: "#2563EB",
     description: "OpenCode AI Terminal Assistant",
     configType: "custom",
   },
@@ -175,7 +175,7 @@ export const CLI_TOOLS = {
     id: "cowork",
     name: "Claude Cowork",
     image: "/providers/claude.png",
-    color: "#D97757",
+    color: "#1D4ED8",
     description: "Claude Desktop Cowork (third-party inference)",
     configType: "custom",
   },
@@ -299,7 +299,7 @@ export const CLI_TOOLS = {
     id: "amp",
     name: "Amp CLI",
     image: "/providers/amp.png",
-    color: "#F97316",
+    color: "#3B82F6",
     description: "Sourcegraph Amp coding assistant CLI",
     docsUrl: "/docs?section=cli-tools&tool=amp",
     configType: "guide",
@@ -410,7 +410,7 @@ amp --model "{{model}}"
       },
       {
         type: "info",
-        text: "Configure 9router as an OpenAI-compatible provider to route all jcode requests through 9router's optimization layer."
+        text: "Configure Mrouter as an OpenAI-compatible provider to route all jcode requests through Mrouter's optimization layer."
       },
       {
         type: "warning",
@@ -547,7 +547,7 @@ gemini extensions install https://github.com/manalkaff/opendesign
     id: "crush",
     name: "Crush",
     image: "/providers/crush.png",
-    color: "#FB923C",
+    color: "#60A5FA",
     description: "Charm Crush terminal AI coding agent",
     configType: "custom",
     docsUrl: "https://github.com/charmbracelet/crush",

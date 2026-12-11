@@ -1,20 +1,20 @@
 // Claude-inspired color palette for Endpoint Proxy
-// Light theme: Warm beige/cream tones
-// Dark theme: Deep charcoal/brown tones
+// Light theme: Cool slate tones
+// Dark theme: Deep charcoal tones
 
 export const COLORS = {
-  // Primary - Warm Coral/Terracotta (Claude-like)
+  // Primary - Brand Blue
   primary: {
-    DEFAULT: "#D97757",
-    hover: "#C56243",
-    light: "#E8A58C",
-    dark: "#B0664D",
+    DEFAULT: "#2563EB",
+    hover: "#1D4ED8",
+    light: "#93C5FD",
+    dark: "#1E40AF",
   },
 
   // Light theme backgrounds
   light: {
-    bg: "#FBF9F6",
-    bgAlt: "#F5F1ED",
+    bg: "#F8FAFC",
+    bgAlt: "#F1F5F9",
     surface: "#FFFFFF",
     sidebar: "rgba(246, 246, 246, 0.8)",
     border: "rgba(0, 0, 0, 0.1)",
