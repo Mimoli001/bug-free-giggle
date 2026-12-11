@@ -2,9 +2,8 @@
 # Creates / reuses a Cloudflare named tunnel through the Cloudflare API and points
 # <CF_SUBDOMAIN>.<CF_DOMAIN> (default: linux.<domain>; linux<N>.<domain> when the N secret is set)
 # at it. Idempotent: it runs on EVERY boot, so a fresh runner always re-attaches the same hostname
-# to the new session. The same tunnel also serves opencode.<host> (the OpenCode web UI):
-# a second ingress rule to the same nginx origin plus a second proxied CNAME, both
-# (re)created here on every boot. No extra token permissions are needed.
+# to the new session. The OpenCode web UI is served by the same nginx on this hostname
+# under the /opencode/ path (see terminal.sh), so no second hostname is provisioned here.
 #
 # Usage: bash cloudflare.sh provision
 # Inputs (env):
@@ -19,8 +18,7 @@
 #                 digits only (after trimming surrounding whitespace) fails this script, so the run
 #                 falls back to a temporary tunnel (no fixed domain).
 #   TTYD_PORT     local origin port that nginx listens on (default 7690)
-# Output files in $WORK: cf-named.token (tunnel run token, mode 600), cf-named.host and
-# cf-opencode.host (opencode.<host>, the OpenCode web UI hostname on the same tunnel)
+# Output files in $WORK: cf-named.token (tunnel run token, mode 600) and cf-named.host
 #
 # Token permissions (create at dash.cloudflare.com > My Profile > API Tokens > Custom token):
 #   Account · Cloudflare Tunnel · Edit
@@ -126,13 +124,7 @@ if [ -n "$NVAL" ] || [ "$DOMAIN" = "$ZONE_NAME" ]; then
 else
   HOST="$DOMAIN"
 fi
-# The OpenCode web UI gets its own hostname on the same tunnel/origin: terminal.sh adds a
-# dedicated nginx server{} for it (the web UI uses absolute /api and /_assets paths, so it
-# cannot live under a path prefix on the main host). Fixed "opencode" label.
-OC_HOST="opencode.$HOST"
-printf %s "$OC_HOST" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
-  || die "invalid OpenCode web hostname: $OC_HOST"
-log "zone $ZONE_NAME found, hostname will be $HOST (OpenCode web: $OC_HOST)"
+log "zone $ZONE_NAME found, hostname will be $HOST"
 
 # ---- 2. find or create the tunnel (remotely managed => ingress is set through the API)
 TNAME="gha-terminal-$(printf %s "$HOST" | tr . -)"
@@ -158,16 +150,15 @@ fi
 [ -n "$TUNNEL_TOKEN" ] && [ "$TUNNEL_TOKEN" != null ] || die "empty tunnel token returned by Cloudflare"
 echo "::add-mask::$TUNNEL_TOKEN"
 
-# ---- 3. ingress: the main hostname serves terminal, /files, /browser and /desktop (nginx routes
-# by path); the opencode.<host> hostname serves the OpenCode web UI (nginx routes by Host to the
-# same OpenCode service that powers the TUI). Both point at the one nginx origin.
-cfg=$(jq -nc --arg h "$HOST" --arg oh "$OC_HOST" --arg s "http://127.0.0.1:$ORIGIN_PORT" \
-  '{config:{ingress:[{hostname:$h,service:$s,originRequest:{}},{hostname:$oh,service:$s,originRequest:{}},{service:"http_status:404"}]}}')
+# ---- 3. ingress: the single hostname serves terminal, /files, /browser, /desktop and the
+# OpenCode web UI at /opencode/ (nginx routes by path, all to the one origin).
+cfg=$(jq -nc --arg h "$HOST" --arg s "http://127.0.0.1:$ORIGIN_PORT" \
+  '{config:{ingress:[{hostname:$h,service:$s,originRequest:{}},{service:"http_status:404"}]}}')
 cf PUT "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" --data "$cfg" >/dev/null \
   || die "cannot set the tunnel ingress"
-log "ingress set: $HOST and $OC_HOST -> http://127.0.0.1:$ORIGIN_PORT"
+log "ingress set: $HOST -> http://127.0.0.1:$ORIGIN_PORT"
 
-# ---- 4. DNS: proxied CNAMEs  host -> <tunnel-id>.cfargotunnel.com (main host, then the web host)
+# ---- 4. DNS: proxied CNAME  host -> <tunnel-id>.cfargotunnel.com
 TARGET="$TUNNEL_ID.cfargotunnel.com"
 ensure_cname() {  # $1 = hostname to (re)point at $TARGET; idempotent, also clears conflicts
   local host="$1" have="" records="" page=1 r count rid rtype rcontent rproxied
@@ -212,10 +203,8 @@ EOF
   fi
 }
 ensure_cname "$HOST"
-ensure_cname "$OC_HOST"
 
 umask 077
 printf %s "$TUNNEL_TOKEN" > "$WORK/cf-named.token"
 printf %s "$HOST" > "$WORK/cf-named.host"
-printf %s "$OC_HOST" > "$WORK/cf-opencode.host"
-log "ready: https://$HOST (OpenCode web: https://$OC_HOST)"
+log "ready: https://$HOST"

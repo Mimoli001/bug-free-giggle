@@ -14,8 +14,8 @@
 #                     or at https://linux<N>.<CF_DOMAIN> when the N secret below is set.
 #                     Token permissions: Account>Cloudflare Tunnel>Edit, Zone>DNS>Edit, Zone>Zone>Read.
 #                     (A Global API Key also works if you additionally set the CF_EMAIL secret.)
-#                     The same token also provisions opencode.<host> (e.g. opencode.linux2.mezd.ir)
-#                     on the same tunnel for the OpenCode web UI; no extra permissions are needed.
+#                     The OpenCode web UI is served by the same tunnel/nginx on this hostname
+#                     under /opencode/ (e.g. https://linux2.mezd.ir/opencode); no extra setup.
 #   CF_DOMAIN         fixed to mezd.ir in this repository (no secret or variable needed)
 #   CF_SUBDOMAIN      (optional repo variable) default "linux"
 #   N                 (optional secret) digits only. When set, the fixed host becomes linux<N>.<CF_DOMAIN>
@@ -40,8 +40,8 @@
 # The OpenCode phone app can also connect manually to https://linux.mezd.ir with username "dev"
 # (or "opencode") and the TTYD_PASS password. nginx routes /api and /auth to the container's
 # OpenCode service; no password is stored in this repository. This requires TTYD_PASS.
-# The official OpenCode web UI (served by that same service) is available on its own origin at
-# https://opencode.linux.mezd.ir (opencode.linux<N>.mezd.ir when N is set), behind the same
+# The official OpenCode web UI (served by that same service) is available at /opencode/ on the
+# same hostname (https://linux.mezd.ir/opencode, linux<N> when N is set), behind the same
 # nginx Basic gate.
 # nginx reuses ordinary OpenCode upstream connections without changing SSE/WebSocket behaviour, and
 # tunnel.sh restarts the fixed named cloudflared tunnel after a fatal exit (protocol stays http2).

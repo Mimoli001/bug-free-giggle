@@ -18,7 +18,7 @@ FILES_PORT=7703                                  # file explorer backend (loopba
 BROWSER_PORT=7704                                # local-address browser backend (loopback only, proxied at /browser/)
 LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside the dev container
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
-OPENCODE_PORT=49374                              # OpenCode API + web UI (container bridge only; proxied at /api/ on the main host and at opencode.<host>)
+OPENCODE_PORT=49374                              # OpenCode API + web UI (container bridge only; proxied at /api/ and /opencode/ on the main host)
 ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
 MROUTER_PORT=53817                               # Mrouter server (fork built from ../mrouter; fixed uncommon port, loopback only)
 MROUTER_GATEWAY_PORT=53818                       # token/caching sidecar in front of Mrouter (proxied at /mr/v1/)
@@ -618,7 +618,7 @@ install_nginx() {   # small front proxy: one URL, per-terminal routing and optio
 
 # ---------------------------------------------------------------- boot
 boot() {
-  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0 router_gateway_ip="" router_gateway_ok=0 mrouter_gateway_ok=0 oc_web_host=""
+  local job="${JOB_START:-$(date +%s)}" here opencode_ip="" opencode_ok=0 router_gateway_ip="" router_gateway_ok=0 mrouter_gateway_ok=0 oc_web_url=""
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log "starting container $IMAGE"
   docker rm -f $CNAME >/dev/null 2>&1 || true
@@ -1150,11 +1150,10 @@ EOS
   # created/refreshed through the Cloudflare API on EVERY boot, so each
   # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
   local named_token="" named_url=""
-  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/opencode-web-url" "$WORK/router-url" "$WORK/mrouter-url" "$WORK/cf-named.token" "$WORK/cf-named.host" "$WORK/cf-opencode.host"
+  rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/opencode-web-url" "$WORK/router-url" "$WORK/mrouter-url" "$WORK/cf-named.token" "$WORK/cf-named.host"
   if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
     if TTYD_PORT="$TTYD_PORT" bash "$here/cloudflare.sh" provision; then
       named_token="$(cat "$WORK/cf-named.token")"; named_url="https://$(cat "$WORK/cf-named.host")"
-      oc_web_host="$(cat "$WORK/cf-opencode.host" 2>/dev/null || echo "opencode.$(cat "$WORK/cf-named.host")")"
     else
       log "WARNING: Cloudflare API setup failed (see the error above) - falling back to another tunnel type"
     fi
@@ -1163,24 +1162,22 @@ EOS
   fi
   if [ -z "$named_token" ] && [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
     named_token="$CF_TUNNEL_TOKEN"; named_url="${CF_TUNNEL_URL:-}"
-    # Legacy manually-created tunnel: its ingress/DNS are managed in the Cloudflare dashboard
-    # (add a public hostname opencode.<host> routed to http://127.0.0.1:7690 there), but nginx
-    # can still route by Host when the public URL is known, so derive the web hostname from it.
-    local legacy_host="${named_url#*://}"; legacy_host="${legacy_host%%/*}"; legacy_host="${legacy_host%%:*}"; legacy_host="${legacy_host%.}"
-    legacy_host=$(printf %s "$legacy_host" | tr 'A-Z' 'a-z')
-    if [[ "$legacy_host" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-      oc_web_host="opencode.$legacy_host"
+  fi
+  # The OpenCode web UI lives at <public host>/opencode on the main hostname (no second DNS name:
+  # opencode.<host> failed TLS at the Cloudflare edge while the main hostname itself works).
+  # Derive the advertised URL from whichever fixed tunnel URL this run provisioned (API-named or
+  # legacy CF_TUNNEL_URL, with or without scheme). On a quick-tunnel-only run named_url is still
+  # empty here, so oc_web_url stays empty and the button/link are withdrawn — the /opencode path
+  # itself still answers on whatever tunnel is up (append it to the quick URL manually).
+  if [ -n "$named_url" ]; then
+    local _oc_host="${named_url#*://}"; _oc_host="${_oc_host%%/*}"; _oc_host="${_oc_host%%:*}"; _oc_host="${_oc_host%.}"
+    _oc_host=$(printf %s "$_oc_host" | tr 'A-Z' 'a-z')
+    if [[ "$_oc_host" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+      oc_web_url="https://$_oc_host/opencode"
     else
-      log "WARNING: cannot derive the OpenCode web hostname from CF_TUNNEL_URL; the web UI subdomain stays disabled this run"
+      log "WARNING: cannot derive the OpenCode web URL from the tunnel URL; the web UI button/link stay disabled this run"
     fi
   fi
-  if [ -n "$oc_web_host" ] && ! [[ "$oc_web_host" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-    log "WARNING: ignoring invalid OpenCode web hostname '$oc_web_host'; the web UI subdomain stays disabled this run"
-    oc_web_host=""
-  fi
-  # Without the API-provisioned tunnel (quick tunnel fallback) there is no fixed opencode.<host>
-  # DNS name to route to; oc_web_host stays empty and no web vhost is generated (fail closed,
-  # the terminal and every existing route are unaffected).
 
   local client_ok=0
   if build_client; then client_ok=1; else
@@ -1219,9 +1216,10 @@ EOS
   # separate from the catch-all local-browser route, preserve their prefixes, and stream SSE/WS
   # without buffering. nginx validates dev:<TTYD_PASS> or opencode:<TTYD_PASS>, then supplies the
   # username that the OpenCode service itself requires. The password is never embedded in the repo.
-  # The same validated credential is rewritten for the web UI vhost below (opencode.<host>), with
-  # two deliberate differences: the paired-session cookie gets the Secure flag nginx-side (the
-  # service itself does not set it), and the PTY WebSocket connect path is ticket-only (see there).
+  # The same validated credential is rewritten for the web UI under /opencode/ below, with
+  # deliberate differences: the paired-session cookie gets the Secure flag nginx-side (the
+  # service itself does not set it), web-UI redirects are re-rooted under /opencode/, and the
+  # PTY WebSocket connect paths are ticket-only (see there).
   if [ "$opencode_ok" = 1 ]; then
     local oc_hash oc_auth_b64
     oc_hash=$(printf %s "$TTYD_PASS" | openssl passwd -apr1 -stdin)
@@ -1272,6 +1270,54 @@ NGX
       auth_basic_user_file $WORK/htpasswd-opencode;
       include $WORK/nginx-opencode-proxy.conf;
     }
+    # Static assets the web UI shell references with ABSOLUTE root paths (/_assets/... etc.)
+    # even when the page itself is loaded from /opencode/: route them straight to the service
+    # instead of the catch-all browser proxy. No existing service uses these prefixes on the
+    # main host (the terminal UI's assets are all inline in client.html).
+    location /_assets/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+    location /icons/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+    location = /site.webmanifest {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+    location = /social-share.png {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-proxy.conf;
+    }
+    # PTY WebSocket, root-absolute form (when the web UI's server URL is this origin):
+    # ticket-only like the /opencode form below — see nginx-opencode-ws.conf.
+    location ~ ^/api/experimental/persistent-pty/[^/]+/connect\$ {
+      auth_basic off;
+      include $WORK/nginx-opencode-ws.conf;
+    }
+    # OpenCode web UI at /opencode/: served by the SAME background service that powers the TUI
+    # (docs: /cli/web). The prefix is stripped by rewrite (the /mr/v1/ pattern) and upstream
+    # redirects are re-rooted under /opencode/ by the web proxy conf. Same nginx Basic gate and
+    # credential rewrite as /api/ — a leaked pairing cookie alone is useless without TTYD_PASS.
+    # The UI derives its server URL from where it was loaded, so its calls arrive in root form
+    # (/api/...) or prefixed form (/opencode/api/...); both are routed (above and here).
+    location = /opencode { return 301 /opencode/; }
+    location /opencode/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      rewrite ^/opencode(/.*)\$ \$1 break;
+      include $WORK/nginx-opencode-web-proxy.conf;
+    }
+    location ~ ^/opencode/api/experimental/persistent-pty/[^/]+/connect\$ {
+      auth_basic off;
+      rewrite ^/opencode(/.*)\$ \$1 break;
+      include $WORK/nginx-opencode-ws-web.conf;
+    }
 NGX
     # PTY WebSocket variant of the proxy conf above: identical streaming/upgrade handling, but the
     # Authorization header is STRIPPED, never injected. The web UI opens this socket with a
@@ -1302,53 +1348,70 @@ NGX
       proxy_send_timeout 86400s;
       send_timeout 86400s;
 NGX
-    # OpenCode web UI on its own hostname (opencode.<host>): the official web UI is served by the
-    # SAME background service that powers the TUI (docs: /cli/web), using absolute /api and
-    # /_assets paths, so it needs a whole origin rather than a path prefix on the main host.
-    # Same nginx Basic gate and credential rewrite as /api/ above — a leaked paired-session
-    # cookie alone is therefore useless without TTYD_PASS. Included at http level (after the
-    # main server{} so the main host stays the default server for this listen socket).
-    if [ -n "$oc_web_host" ]; then
-      cat > "$WORK/nginx-opencode-web.conf" <<NGX
-  server {
-    listen 127.0.0.1:$TTYD_PORT;
-    server_name $oc_web_host;
-    auth_basic "OpenCode";
-    auth_basic_user_file $WORK/htpasswd-opencode;
-    # No unauthenticated /healthz here: a `return` location would run in the rewrite phase,
-    # before auth_basic (access phase), silently bypassing the gate. The main host keeps its
-    # public probe; this vhost answers 401 to unauthenticated probes instead (used below).
-    location ~ ^/api/experimental/persistent-pty/[^/]+/connect\$ {
-      auth_basic off;
-      include $WORK/nginx-opencode-ws.conf;
-    }
-    location / {
-      include $WORK/nginx-opencode-proxy.conf;
-    }
-  }
+    # Web-proxy variants for /opencode/: identical to the two confs above except upstream
+    # redirects (e.g. the pairing flow's 302 to /) are re-rooted under /opencode/, so the
+    # browser stays on the web UI instead of landing on the terminal page. Keep in sync.
+    cat > "$WORK/nginx-opencode-web-proxy.conf" <<NGX
+      proxy_pass http://opencode_api;
+      proxy_redirect ~^/(.*)\$ /opencode/\$1;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection \$opencode_connection;
+      proxy_set_header Authorization "Basic $oc_auth_b64";
+      proxy_cookie_flags ~^opencode_session secure httponly;
+      proxy_set_header Accept-Encoding "";
+      proxy_request_buffering off;
+      proxy_buffering off;
+      proxy_cache off;
+      proxy_socket_keepalive on;
+      gzip off;
+      client_max_body_size 0;
+      proxy_connect_timeout 5s;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+      send_timeout 86400s;
 NGX
-    else
-      : > "$WORK/nginx-opencode-web.conf"
-    fi
+    cat > "$WORK/nginx-opencode-ws-web.conf" <<NGX
+      proxy_pass http://opencode_api;
+      proxy_redirect ~^/(.*)\$ /opencode/\$1;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection \$opencode_connection;
+      proxy_set_header Authorization "";
+      proxy_set_header Accept-Encoding "";
+      proxy_request_buffering off;
+      proxy_buffering off;
+      proxy_cache off;
+      proxy_socket_keepalive on;
+      gzip off;
+      client_max_body_size 0;
+      proxy_connect_timeout 5s;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+      send_timeout 86400s;
+NGX
   else
     : > "$WORK/nginx-opencode-upstream.conf"
+    # Fail closed like /api/ above: without TTYD_PASS (or with the service down) every OpenCode
+    # path — API, web UI and its static assets — answers 503 and nothing is proxied upstream.
     cat > "$WORK/nginx-opencode.conf" <<'NGX'
     location /api/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
     location /auth/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
+    location /_assets/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location /icons/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location = /site.webmanifest { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location = /social-share.png { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location = /opencode { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location /opencode/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
 NGX
-    # Fail closed like /api/ above: without TTYD_PASS (or with the service down) the web hostname
-    # still resolves to this nginx, but every path answers 503 and nothing is proxied upstream.
-    if [ -n "$oc_web_host" ]; then
-      cat > "$WORK/nginx-opencode-web.conf" <<NGX
-  server {
-    listen 127.0.0.1:$TTYD_PORT;
-    server_name $oc_web_host;
-    location / { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
-  }
-NGX
-    else
-      : > "$WORK/nginx-opencode-web.conf"
-    fi
   fi
 
   # 9router's public /v1 endpoint uses Bearer auth at the sidecar, not the terminal's Basic auth.
@@ -1485,12 +1548,13 @@ NGX
     [ -n "${TTYD_PASS:-}" ] && live_url="https://raw.githubusercontent.com/$REPO/$LIVE_BRANCH/$LIVE_FILE"
     local desktop_enabled=false
     [ "$desktop_ok" = 1 ] && desktop_enabled=true
-    # The toolbar's OpenCode Web button points at the dedicated subdomain; only advertise it
-    # when the vhost will actually proxy (known hostname + healthy service), never on a quick tunnel.
-    local oc_web_url=""
-    if [ "$opencode_ok" = 1 ] && [ -n "$oc_web_host" ]; then oc_web_url="https://$oc_web_host"; fi
+    # The toolbar's OpenCode Web button points at <host>/opencode; only advertise it when the
+    # path will actually proxy (healthy service + a fixed tunnel URL was derived), never on a
+    # quick tunnel (oc_web_url stays empty there by construction, see the derivation above).
+    local ocw_url=""
+    if [ "$opencode_ok" = 1 ]; then ocw_url="$oc_web_url"; fi
     printf '{"slots":%d,"deadline":%d,"job":%d,"fixed":%s,"live":"%s","desktop":%s,"opencode_web":"%s"}\n' \
-      "$TERM_SLOTS" "$(( job + SESSION_SECONDS ))" "$job" "$fixed" "$live_url" "$desktop_enabled" "$oc_web_url" > "$WORK/info.json"
+      "$TERM_SLOTS" "$(( job + SESSION_SECONDS ))" "$job" "$fixed" "$live_url" "$desktop_enabled" "$ocw_url" > "$WORK/info.json"
     : > "$WORK/nginx-slots.conf"
     for i in $(seq 1 "$TERM_SLOTS"); do
       port=$((TTYD_SLOT_BASE + i - 1))
@@ -1573,7 +1637,6 @@ $files_route
       include $WORK/nginx-browser-common.conf;
     }
   }
-  include $WORK/nginx-opencode-web.conf;
 }
 NGX
   else
@@ -1628,7 +1691,6 @@ $ws_auth
       proxy_set_header Host \$host;
     }
   }
-  include $WORK/nginx-opencode-web.conf;
 }
 NGX
   fi
@@ -1678,26 +1740,26 @@ NGX
       log "WARNING: OpenCode endpoint returned HTTP $oc_proxy_code through nginx"
     fi
   fi
-  # OpenCode web UI vhost proof (Host-selected, exactly as Cloudflare will reach it): the SPA
-  # shell must answer 200 with the authenticated user, /api/info must pass the credential
-  # rewrite, and an unauthenticated request must stop at the nginx gate (401, never proxied).
-  # Fail-open like every other route here: a failure only disables the button/link below.
+  # OpenCode web UI proof under /opencode/ on the main host, exactly as Cloudflare will reach
+  # it: the SPA shell must answer 200 with the authenticated user, /opencode/api/info must pass
+  # the credential rewrite, and an unauthenticated request must stop at the nginx gate (401,
+  # never proxied). Fail-open like every other route here: a failure only disables button/link.
   local ocweb_ok=0
-  if [ -n "$oc_web_host" ]; then
+  if [ -n "$oc_web_url" ]; then
     if [ "$opencode_ok" = 1 ]; then
       local ocweb_code ocweb_root ocweb_unauth
-      ocweb_code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -u "dev:$TTYD_PASS" -H "Host: $oc_web_host" \
-        "http://127.0.0.1:$TTYD_PORT/api/info" || true)
-      curl -s -m 5 -u "dev:$TTYD_PASS" -H "Host: $oc_web_host" "http://127.0.0.1:$TTYD_PORT/" -o "$WORK/ocweb.html" 2>/dev/null || true
+      ocweb_code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -u "dev:$TTYD_PASS" \
+        "http://127.0.0.1:$TTYD_PORT/opencode/api/info" || true)
+      curl -s -m 5 -u "dev:$TTYD_PASS" "http://127.0.0.1:$TTYD_PORT/opencode/" -o "$WORK/ocweb.html" 2>/dev/null || true
       ocweb_root=000; grep -q 'OpenCode</title>' "$WORK/ocweb.html" 2>/dev/null && ocweb_root=200
-      ocweb_unauth=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Host: $oc_web_host" \
-        "http://127.0.0.1:$TTYD_PORT/api/info" || true)
+      ocweb_unauth=$(curl -s -o /dev/null -w '%{http_code}' -m 5 \
+        "http://127.0.0.1:$TTYD_PORT/opencode/" || true)
       rm -f "$WORK/ocweb.html"
       if [ "$ocweb_code" = 200 ] && [ "$ocweb_root" = 200 ] && [ "$ocweb_unauth" = 401 ]; then
         ocweb_ok=1
-        log "OpenCode web UI is healthy at https://$oc_web_host (nginx Basic gate + credential rewrite verified)"
+        log "OpenCode web UI is healthy at $oc_web_url (nginx Basic gate + credential rewrite verified)"
       else
-        log "WARNING: OpenCode web UI check failed (api=$ocweb_code page=$ocweb_root unauth=$ocweb_unauth); the vhost stays configured but the button/link are withdrawn"
+        log "WARNING: OpenCode web UI check failed (api=$ocweb_code page=$ocweb_root unauth=$ocweb_unauth); the /opencode path stays configured but the button/link are withdrawn"
         # Withdraw the toolbar button (info.json was already written above) so the terminal UI
         # never advertises a web UI that just failed its checks; the summary link below is gated
         # on ocweb_ok the same way.
@@ -1706,7 +1768,7 @@ NGX
         fi
       fi
     else
-      log "OpenCode web UI at https://$oc_web_host is fail-closed (503) until TTYD_PASS is set and the OpenCode service answers"
+      log "OpenCode web UI at $oc_web_url is fail-closed (503) until TTYD_PASS is set and the OpenCode service answers"
     fi
   fi
   if [ "$router_gateway_ok" = 1 ]; then
@@ -1815,11 +1877,11 @@ NGX
     printf %s "$url" > "$WORK/opencode-url"
     log "OpenCode app manual server: $url (username: dev; password: TTYD_PASS)"
   fi
-  # Advertise the web UI subdomain only when its vhost passed the checks above AND the named
-  # tunnel (the only transport that can carry the fixed opencode.<host> name) actually connected.
-  if [ "${ocweb_ok:-0}" = 1 ] && [ "$up" = 1 ] && [ -n "$oc_web_host" ]; then
-    printf 'https://%s' "$oc_web_host" > "$WORK/opencode-web-url"
-    log "OpenCode web UI: https://$oc_web_host (browser login: user dev or opencode, password TTYD_PASS)"
+  # Advertise the web UI path only when its route passed the checks above AND a tunnel (the
+  # transport that carries the <host>/opencode URL) actually connected this run.
+  if [ "${ocweb_ok:-0}" = 1 ] && [ "$up" = 1 ] && [ -n "$oc_web_url" ]; then
+    printf %s "$oc_web_url" > "$WORK/opencode-web-url"
+    log "OpenCode web UI: $oc_web_url (browser login: user dev or opencode, password TTYD_PASS)"
   fi
   if [ "$router_gateway_ok" = 1 ] && [ -n "$url" ]; then
     printf '%s/v1' "$url" > "$WORK/router-url"
