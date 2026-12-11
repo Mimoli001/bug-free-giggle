@@ -833,7 +833,13 @@ src.backup(dst, pages=4000, sleep=0.05); dst.close(); src.close()
         fi
       '; then
         docker exec -d -u "$CUSER" -e HOME="/home/$CUSER" "$CNAME" bash -lc '
-          if command -v pgrep >/dev/null 2>&1 && pgrep -f "mrouter-src/.next/standalone/custom-server" >/dev/null 2>&1; then exit 0; fi
+          # Match the supervisor loop, not the node command line: a plain path pattern appears
+          # verbatim in the command line of this very shell (self-match, never launches), and
+          # Next rewrites the node title to "next-server (v...)" so an anchored node pattern
+          # misses the real server. The loop below is launched with $HOME expanded by this
+          # shell, while this snippet text keeps the unexpanded form, so the expanded pattern
+          # matches only the already-running loop.
+          if command -v pgrep >/dev/null 2>&1 && pgrep -f "while :; do DATA_DIR=$HOME/.mrouter PORT=53817" >/dev/null 2>&1; then exit 0; fi
           rm -f "$HOME/.mrouter/launcher.pid"
           nohup bash -c "while :; do DATA_DIR=$HOME/.mrouter PORT=53817 HOSTNAME=127.0.0.1 node $HOME/mrouter-src/.next/standalone/custom-server.js --port 53817 >>/tmp/mrouter.log 2>&1; echo \"[terminal] mrouter exited; restarting in 2s\" >>/tmp/mrouter.log; sleep 2; done" </dev/null >/dev/null 2>&1 &
         '
