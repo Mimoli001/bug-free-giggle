@@ -11,9 +11,11 @@
 #   CF_DOMAIN     zone, e.g. mezd.ir   (a full hostname such as linux.mezd.ir also works)
 #   CF_SUBDOMAIN  optional, default "linux"
 #   N             optional secret, digits only; when set (and non-empty) the host is
-#                 linux<N>.<CF_DOMAIN> (e.g. N=2 -> linux2.mezd.ir) and CF_SUBDOMAIN is ignored.
-#                 Unset/empty keeps the CF_SUBDOMAIN behavior above exactly. A non-digit value
-#                 fails this script, so the run falls back to a temporary tunnel (no fixed domain).
+#                 linux<N>.<zone of CF_DOMAIN> (e.g. N=2 -> linux2.mezd.ir) and CF_SUBDOMAIN is ignored.
+#                 This applies even when CF_DOMAIN is a full hostname (linux.mezd.ir -> linux2.mezd.ir).
+#                 Unset/empty keeps the CF_SUBDOMAIN behavior above exactly. A value that is not
+#                 digits only (after trimming surrounding whitespace) fails this script, so the run
+#                 falls back to a temporary tunnel (no fixed domain).
 #   TTYD_PORT     local origin port that nginx listens on (default 7690)
 # Output files in $WORK: cf-named.token (tunnel run token, mode 600) and cf-named.host
 #
@@ -44,14 +46,23 @@ DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}";
 # N secret (digits only) wins over CF_SUBDOMAIN when set; unset/empty leaves behavior unchanged.
 # The value is never echoed back in errors: it is a secret. Invalid N aborts provisioning, and
 # terminal.sh catches that and falls back to another tunnel type for this run.
-NVAL="$(clean "${N:-}")"
+# Surrounding whitespace is trimmed (paste accidents), but internal whitespace is rejected:
+# unlike clean(), which would silently collapse "2 3" into "23".
+RAW_N="${N:-}"
+NVAL="$RAW_N"
+NVAL="${NVAL#"${NVAL%%[![:space:]]*}"}"
+NVAL="${NVAL%"${NVAL##*[![:space:]]}"}"
+case "$NVAL" in
+  *[[:space:]]*) die "invalid N secret: must contain digits only" ;;
+esac
 if [ -n "$NVAL" ]; then
   printf %s "$NVAL" | grep -Eq '^[0-9]+$' || die "invalid N secret: must contain digits only"
   SUB="linux$NVAL"
   [ "${#SUB}" -le 63 ] || die "invalid N secret: hostname label too long"
 else
   SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
-  [ "${#SUB}" -le 63 ] || die "invalid CF_SUBDOMAIN (too long): $SUB"
+  # The >63 length check lives at the HOST computation below, so an over-long SUB only
+  # fails when SUB is actually used (zone-form CF_DOMAIN, or N set - already checked above).
 fi
 # Operator-controlled but still validated: these values go into API query strings and DNS names.
 printf %s "$DOMAIN" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
@@ -101,7 +112,17 @@ while [ "$(printf %s "$cand" | tr -cd . | wc -c)" -ge 1 ]; do
 done
 [ -n "$ZONE_ID" ] || die "zone for '$DOMAIN' not found in this Cloudflare account (is the domain added and active?)"
 [ -n "$ACCOUNT_ID" ] || die "could not read the account id of zone $ZONE_NAME"
-if [ "$DOMAIN" = "$ZONE_NAME" ]; then HOST="$SUB.$ZONE_NAME"; else HOST="$DOMAIN"; fi
+# A set N forces linux<N>.<zone> even when CF_DOMAIN is a full hostname (e.g. linux.mezd.ir):
+# without this, HOST would be $DOMAIN itself and SUB (hence linux<N>) would be silently ignored.
+# Without N the historical rule stands: zone form uses $SUB.$ZONE_NAME, full-hostname form uses
+# $DOMAIN verbatim. The SUB length check sits here so it only fires when SUB is actually used
+# (the N branch already enforced it above, so this only bites zone-form CF_SUBDOMAIN).
+if [ -n "$NVAL" ] || [ "$DOMAIN" = "$ZONE_NAME" ]; then
+  [ "${#SUB}" -le 63 ] || die "invalid CF_SUBDOMAIN (too long): $SUB"
+  HOST="$SUB.$ZONE_NAME"
+else
+  HOST="$DOMAIN"
+fi
 log "zone $ZONE_NAME found, hostname will be $HOST"
 
 # ---- 2. find or create the tunnel (remotely managed => ingress is set through the API)
