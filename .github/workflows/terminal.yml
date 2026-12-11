@@ -42,7 +42,7 @@
 # OpenCode service; no password is stored in this repository. This requires TTYD_PASS.
 # The official OpenCode web UI (served by that same service) is available on its own origin at
 # https://opencode.linux.mezd.ir (opencode.linux<N>.mezd.ir when N is set), behind the same
-# nginx Basic gate; see OPENCODE-WEB.md at the repository root.
+# nginx Basic gate.
 # nginx reuses ordinary OpenCode upstream connections without changing SSE/WebSocket behaviour, and
 # tunnel.sh restarts the fixed named cloudflared tunnel after a fatal exit (protocol stays http2).
 # 9router is available as an OpenAI-compatible API at https://linux.mezd.ir/v1 with Bearer

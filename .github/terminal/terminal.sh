@@ -18,7 +18,7 @@ FILES_PORT=7703                                  # file explorer backend (loopba
 BROWSER_PORT=7704                                # local-address browser backend (loopback only, proxied at /browser/)
 LOCAL_AGENT_PORT=7705                            # loopback tunnel agent inside the dev container
 DESKTOP_PORT=7708                                # isolated Selkies desktop (loopback only, proxied at /desktop/)
-OPENCODE_PORT=49374                              # OpenCode API + web UI (container bridge only; proxied at /api/ on the main host and at opencode.<host> — see OPENCODE-WEB.md)
+OPENCODE_PORT=49374                              # OpenCode API + web UI (container bridge only; proxied at /api/ on the main host and at opencode.<host>)
 ROUTER_GATEWAY_PORT=20129                        # token/caching sidecar in front of 9router (proxied at /v1/)
 MROUTER_PORT=53817                               # Mrouter server (fork built from ../mrouter; fixed uncommon port, loopback only)
 MROUTER_GATEWAY_PORT=53818                       # token/caching sidecar in front of Mrouter (proxied at /mr/v1/)
@@ -1164,8 +1164,8 @@ EOS
   if [ -z "$named_token" ] && [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
     named_token="$CF_TUNNEL_TOKEN"; named_url="${CF_TUNNEL_URL:-}"
     # Legacy manually-created tunnel: its ingress/DNS are managed in the Cloudflare dashboard
-    # (see OPENCODE-WEB.md for the opencode.<host> route to add there), but nginx can still route
-    # by Host when the public URL is known, so derive the web hostname from it.
+    # (add a public hostname opencode.<host> routed to http://127.0.0.1:7690 there), but nginx
+    # can still route by Host when the public URL is known, so derive the web hostname from it.
     local legacy_host="${named_url#*://}"; legacy_host="${legacy_host%%/*}"; legacy_host="${legacy_host%%:*}"; legacy_host="${legacy_host%.}"
     legacy_host=$(printf %s "$legacy_host" | tr 'A-Z' 'a-z')
     if [[ "$legacy_host" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
