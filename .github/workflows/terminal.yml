@@ -10,11 +10,16 @@
 #                     /links, /status, /save, /restart (fresh run + stop this one), /stop.
 #   CF_API_TOKEN      (optional, recommended) Cloudflare API token. With CF_DOMAIN set, every run creates/reuses a
 #                     named tunnel and (re)writes the DNS record, so the terminal, /files, /browser and /desktop
-#                     are always reachable at https://<CF_SUBDOMAIN or "linux">.<CF_DOMAIN> (e.g. linux.mezd.ir).
+#                     are always reachable at https://<CF_SUBDOMAIN or "linux">.<CF_DOMAIN> (e.g. linux.mezd.ir),
+#                     or at https://linux<N>.<CF_DOMAIN> when the N secret below is set.
 #                     Token permissions: Account>Cloudflare Tunnel>Edit, Zone>DNS>Edit, Zone>Zone>Read.
 #                     (A Global API Key also works if you additionally set the CF_EMAIL secret.)
 #   CF_DOMAIN         fixed to mezd.ir in this repository (no secret or variable needed)
 #   CF_SUBDOMAIN      (optional repo variable) default "linux"
+#   N                 (optional secret) digits only. When set, the fixed host becomes linux<N>.<CF_DOMAIN>
+#                     (e.g. N=2 -> linux2.mezd.ir, N=10 -> linux10.mezd.ir) and CF_SUBDOMAIN is ignored.
+#                     Unset/empty keeps the default host above exactly. A non-digit value fails the
+#                     fixed-domain setup for that run (fallback to another tunnel type).
 #   CF_TUNNEL_TOKEN   (optional, legacy) manually created named-tunnel token + CF_TUNNEL_URL variable
 #   GIT_PAT           (optional) fine-grained PAT so `git push` works from inside the terminal
 # Variables: GIT_NAME, GIT_EMAIL (optional), CLAUDE_CODE_VERSION, CODEX_VERSION, QODER_VERSION
@@ -83,6 +88,7 @@ jobs:
       CF_EMAIL: ${{ secrets.CF_EMAIL }}
       CF_DOMAIN: mezd.ir
       CF_SUBDOMAIN: ${{ vars.CF_SUBDOMAIN }}
+      N: ${{ secrets.N }}
       CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
       CF_TUNNEL_URL: ${{ vars.CF_TUNNEL_URL }}
       GIT_PAT: ${{ secrets.GIT_PAT }}

@@ -1146,7 +1146,8 @@ EOS
   fi
 
   # Fixed Cloudflare hostname: with CF_API_TOKEN + CF_DOMAIN the tunnel, its ingress and the DNS record
-  # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>) are created/refreshed through the Cloudflare API on EVERY boot, so each
+  # (<CF_SUBDOMAIN|linux>.<CF_DOMAIN>, or linux<N>.<CF_DOMAIN> when the digits-only N secret is set) are
+  # created/refreshed through the Cloudflare API on EVERY boot, so each
   # new run re-attaches the same address. Falls back to the legacy CF_TUNNEL_TOKEN, then to a quick tunnel.
   local named_token="" named_url=""
   rm -f "$WORK/public-url" "$WORK/opencode-url" "$WORK/router-url" "$WORK/mrouter-url" "$WORK/cf-named.token" "$WORK/cf-named.host"

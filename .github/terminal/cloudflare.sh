@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Creates / reuses a Cloudflare named tunnel through the Cloudflare API and points
-# <CF_SUBDOMAIN>.<CF_DOMAIN> (default: linux.<domain>) at it. Idempotent: it runs on EVERY boot,
-# so a fresh runner always re-attaches the same hostname to the new session.
+# <CF_SUBDOMAIN>.<CF_DOMAIN> (default: linux.<domain>; linux<N>.<domain> when the N secret is set)
+# at it. Idempotent: it runs on EVERY boot, so a fresh runner always re-attaches the same hostname
+# to the new session.
 #
 # Usage: bash cloudflare.sh provision
 # Inputs (env):
@@ -9,6 +10,10 @@
 #   CF_EMAIL      optional, only when CF_API_TOKEN is really a Global API Key
 #   CF_DOMAIN     zone, e.g. mezd.ir   (a full hostname such as linux.mezd.ir also works)
 #   CF_SUBDOMAIN  optional, default "linux"
+#   N             optional secret, digits only; when set (and non-empty) the host is
+#                 linux<N>.<CF_DOMAIN> (e.g. N=2 -> linux2.mezd.ir) and CF_SUBDOMAIN is ignored.
+#                 Unset/empty keeps the CF_SUBDOMAIN behavior above exactly. A non-digit value
+#                 fails this script, so the run falls back to a temporary tunnel (no fixed domain).
 #   TTYD_PORT     local origin port that nginx listens on (default 7690)
 # Output files in $WORK: cf-named.token (tunnel run token, mode 600) and cf-named.host
 #
@@ -36,7 +41,18 @@ EMAIL="$(clean "${CF_EMAIL:-}")"
 DOMAIN="$(clean "${CF_DOMAIN:-}" | tr 'A-Z' 'a-z')"
 DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"; DOMAIN="${DOMAIN%.}"
 [ -n "$DOMAIN" ] || die "CF_DOMAIN is empty"
-SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
+# N secret (digits only) wins over CF_SUBDOMAIN when set; unset/empty leaves behavior unchanged.
+# The value is never echoed back in errors: it is a secret. Invalid N aborts provisioning, and
+# terminal.sh catches that and falls back to another tunnel type for this run.
+NVAL="$(clean "${N:-}")"
+if [ -n "$NVAL" ]; then
+  printf %s "$NVAL" | grep -Eq '^[0-9]+$' || die "invalid N secret: must contain digits only"
+  SUB="linux$NVAL"
+  [ "${#SUB}" -le 63 ] || die "invalid N secret: hostname label too long"
+else
+  SUB="$(clean "${CF_SUBDOMAIN:-linux}" | tr 'A-Z' 'a-z')"; SUB="${SUB:-linux}"
+  [ "${#SUB}" -le 63 ] || die "invalid CF_SUBDOMAIN (too long): $SUB"
+fi
 # Operator-controlled but still validated: these values go into API query strings and DNS names.
 printf %s "$DOMAIN" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
   || die "invalid CF_DOMAIN: $DOMAIN"
