@@ -36,6 +36,25 @@ MAX_UPLOADS="${MAX_UPLOADS:-4}"                  # at most four 200 MiB chunks o
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
+# Optional MEGA mirror (official MEGAcmd CLI, installed by the workflow when the MEGA_EMAIL +
+# MEGA_PASSWORD secrets are set; unset both = GitHub-only, as before). When enabled, a snapshot
+# is complete only when BOTH GitHub and MEGA hold every chunk + the .done manifest at the exact
+# recorded sizes; a MEGA failure after MEGA_RETRIES attempts rolls the snapshot back on both
+# stores (previous complete snapshot intact) and the next autosave retries from scratch.
+MEGA_FOLDER="${MEGA_FOLDER:-/bug-free-giggle/terminal-state}"  # remote folder on the MEGA account
+case "$MEGA_FOLDER" in /*) ;; *) MEGA_FOLDER=/bug-free-giggle/terminal-state;; esac
+MEGA_FOLDER="${MEGA_FOLDER%/}"
+case "$MEGA_FOLDER" in ''|/|//*|*//*|*..*|*[[:space:]]*) MEGA_FOLDER=/bug-free-giggle/terminal-state;; esac
+MEGA_UPLOAD_TIMEOUT="${MEGA_UPLOAD_TIMEOUT:-300}" # per attempt, per chunk, to MEGA
+case "$MEGA_UPLOAD_TIMEOUT" in ''|*[!0-9]*) MEGA_UPLOAD_TIMEOUT=300;; esac
+[ "$MEGA_UPLOAD_TIMEOUT" -ge 30 ] || MEGA_UPLOAD_TIMEOUT=300
+MEGA_LOGIN_TIMEOUT="${MEGA_LOGIN_TIMEOUT:-180}"   # per login attempt (fetching nodes can be slow)
+case "$MEGA_LOGIN_TIMEOUT" in ''|*[!0-9]*) MEGA_LOGIN_TIMEOUT=180;; esac
+[ "$MEGA_LOGIN_TIMEOUT" -ge 30 ] || MEGA_LOGIN_TIMEOUT=180
+MEGA_RETRIES="${MEGA_RETRIES:-3}"                  # login/mkdir/upload/list attempts before giving up
+case "$MEGA_RETRIES" in ''|*[!0-9]*) MEGA_RETRIES=3;; esac
+[ "$MEGA_RETRIES" -ge 1 ] || MEGA_RETRIES=3
+MEGA_ACTIVE=0                                      # 1 only while this save is logged in to MEGA
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
 # NOTE: ~/.9router (db, connect.env, runtime deps), ~/.mrouter (db, runtime deps; its build output
@@ -81,6 +100,15 @@ assets() {
   rid=$(timeout 30 gh release view "$TAG" -R "$REPO" --json databaseId -q .databaseId 2>/dev/null) || return 1
   [ -n "$rid" ] || return 1
   out=$(timeout 60 gh api --paginate "repos/$REPO/releases/$rid/assets?per_page=100" --jq '.[].name' 2>/dev/null) || return 1
+  printf '%s\n' "$out"
+}
+assets_sizes() {
+  # Like assets() but "<name> <size>" lines, so a save can verify every chunk AND the manifest
+  # byte-for-byte size on GitHub, not just their presence. Same pagination/non-zero contract.
+  local rid out
+  rid=$(timeout 30 gh release view "$TAG" -R "$REPO" --json databaseId -q .databaseId 2>/dev/null) || return 1
+  [ -n "$rid" ] || return 1
+  out=$(timeout 60 gh api --paginate "repos/$REPO/releases/$rid/assets?per_page=100" --jq '.[] | "\(.name) \(.size)"' 2>/dev/null) || return 1
   printf '%s\n' "$out"
 }
 sort_stamps() {
@@ -157,6 +185,149 @@ ckpt_status() {
   printf '{"state":"%s","msg":"%s","ts":%s}\n' "$1" "$msg" "$(date +%s)" | $SUDO tee "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" >/dev/null 2>&1 || return 0
   $SUDO mv -f "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
   ckpt_chown "$STATE_DIR/workspaces/.checkpoint-status.json"
+}
+
+# ---------------------------------------------------------------- MEGA mirror
+# Second checkpoint store through the official MEGAcmd CLI (mega-login/mega-put/mega-ls/...).
+# Enabled only when BOTH MEGA_EMAIL and MEGA_PASSWORD are set (the workflow installs MEGAcmd
+# then); neither set = GitHub-only as before. The password is passed as an argv argument because
+# MEGAcmd's non-interactive login requires it ("Extra args required in non-interactive mode"
+# otherwise) -- acceptable on this single-job ephemeral runner, and the credentials are unset
+# from this subshell's environment right after login so chunk workers never carry them.
+# An account with MFA enabled cannot log in this way (it would prompt interactively and time
+# out): use a dedicated backup account without MFA.
+mega_setup() {
+  MEGA_ACTIVE=0
+  if [ -z "${MEGA_EMAIL:-}" ] && [ -z "${MEGA_PASSWORD:-}" ]; then
+    log "MEGA mirror: MEGA_EMAIL/MEGA_PASSWORD not set -- checkpoints go to GitHub only (set both secrets to enable the mirror)"
+    return 0
+  fi
+  if [ -z "${MEGA_EMAIL:-}" ] || [ -z "${MEGA_PASSWORD:-}" ]; then
+    log "MEGA mirror: only one of MEGA_EMAIL/MEGA_PASSWORD is set -- set both or neither"
+    echo "::error title=MEGA mirror misconfigured::set both MEGA_EMAIL and MEGA_PASSWORD secrets (or neither)"
+    return 1
+  fi
+  if ! command -v mega-login >/dev/null; then
+    log "MEGA mirror: MEGAcmd is not installed (mega-login not found)"
+    echo "::error title=MEGA mirror unavailable::MEGAcmd not installed; the workflow install step must succeed"
+    return 1
+  fi
+  ckpt_status running "Logging in to MEGA"
+  ckpt_log "Logging in to MEGA (checkpoint mirror)"
+  # Drop any stale session a previous save in this run left on the shared MEGAcmd server.
+  timeout 30 mega-logout >/dev/null 2>&1 || true
+  local attempt=0 ok=0 last_line=""
+  while [ "$attempt" -lt "$MEGA_RETRIES" ]; do
+    attempt=$((attempt + 1))
+    if timeout "$MEGA_LOGIN_TIMEOUT" mega-login "$MEGA_EMAIL" "$MEGA_PASSWORD" >"$WORK/mega-login.log" 2>&1 \
+       && timeout 60 mega-whoami >"$WORK/mega-whoami.log" 2>&1; then
+      ok=1; break
+    fi
+    last_line=$(tail -n 1 "$WORK/mega-login.log" 2>/dev/null | cut -c1-160)
+    log "MEGA mirror: login attempt $attempt/$MEGA_RETRIES failed${last_line:+ -- $last_line}"
+    [ "$attempt" -lt "$MEGA_RETRIES" ] && sleep 5
+  done
+  if [ "$ok" != 1 ]; then
+    log "MEGA mirror: login failed after $MEGA_RETRIES attempt(s) -- checkpoint aborted, previous snapshot intact"
+    echo "::error title=MEGA mirror login failed::could not log in to MEGA after $MEGA_RETRIES attempt(s); checkpoint aborted, previous snapshot intact"
+    ckpt_status failed "MEGA login failed; previous snapshot intact"
+    return 1
+  fi
+  log "MEGA mirror: logged in (attempt $attempt)"
+  attempt=0; ok=0
+  while [ "$attempt" -lt "$MEGA_RETRIES" ]; do
+    attempt=$((attempt + 1))
+    if timeout 60 mega-mkdir -p "$MEGA_FOLDER" >"$WORK/mega-mkdir.log" 2>&1; then ok=1; break; fi
+    last_line=$(tail -n 1 "$WORK/mega-mkdir.log" 2>/dev/null | cut -c1-160)
+    log "MEGA mirror: mkdir $MEGA_FOLDER attempt $attempt/$MEGA_RETRIES failed${last_line:+ -- $last_line}"
+    [ "$attempt" -lt "$MEGA_RETRIES" ] && sleep 3
+  done
+  if [ "$ok" != 1 ]; then
+    log "MEGA mirror: could not create $MEGA_FOLDER after $MEGA_RETRIES attempt(s) -- checkpoint aborted"
+    echo "::error title=MEGA mirror unavailable::could not create mirror folder $MEGA_FOLDER; checkpoint aborted"
+    ckpt_status failed "MEGA folder unavailable; previous snapshot intact"
+    timeout 30 mega-logout >/dev/null 2>&1 || true
+    return 1
+  fi
+  ckpt_log "MEGA mirror ready ($MEGA_FOLDER)"
+  MEGA_ACTIVE=1
+  unset MEGA_EMAIL MEGA_PASSWORD   # chunk workers and manifest uploads only need the live session
+  return 0
+}
+mega_logout_quiet() {
+  [ "${MEGA_ACTIVE:-0}" = 1 ] || return 0
+  timeout 30 mega-logout >/dev/null 2>&1 || true
+  MEGA_ACTIVE=0
+}
+mega_listing() {
+  # "<name> <size>" lines for the files directly in $MEGA_FOLDER. mega-ls -l prints
+  # FLAGS VERS SIZE DATE NAME; with a single-token date format SIZE stays field 3 and the
+  # basename stays the last field regardless of the date layout.
+  command -v mega-ls >/dev/null || return 1
+  timeout 120 mega-ls -l --time-format="%Y%m%d%H%M%S" "$MEGA_FOLDER" 2>/dev/null | awk '
+    $1 ~ /^-/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+      name = $NF; sub(/.*\//, "", name)
+      if (name != "") print name, $3
+    }'
+}
+mega_listing_retry() {  # $1 = output file; retries cover a lagging MEGAcmd local cache
+  local outfile="$1" attempt=0
+  while [ "$attempt" -lt "$MEGA_RETRIES" ]; do
+    attempt=$((attempt + 1))
+    if mega_listing > "$outfile.tmp" && [ -s "$outfile.tmp" ]; then
+      mv -f "$outfile.tmp" "$outfile"; return 0
+    fi
+    [ "$attempt" -lt "$MEGA_RETRIES" ] && sleep 3
+  done
+  return 1
+}
+mega_put_retry() {  # $1 = local file, $2 = remote dir (trailing slash), $3 = log file
+  local file="$1" dest="$2" logf="${3:-$WORK/mega-put.log}" attempt=0
+  while [ "$attempt" -lt "$MEGA_RETRIES" ]; do
+    attempt=$((attempt + 1))
+    if timeout --foreground "$MEGA_UPLOAD_TIMEOUT" mega-put -c "$file" "$dest" >>"$logf" 2>&1; then
+      return 0
+    fi
+    log "MEGA mirror: upload of $(basename "$file") attempt $attempt/$MEGA_RETRIES failed"
+    [ "$attempt" -lt "$MEGA_RETRIES" ] && sleep 3
+  done
+  return 1
+}
+mega_prune() {  # $1 = current timestamp, $2 = verified "<name> <size>" listing file
+  local cur="$1" listing="$2" stamps="" t a _sz keep_ts="" deleted=0
+  stamps=$(awk '{print $1}' "$listing" | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps)
+  # Never prune from an unparseable listing: that would read as "keep only the current snapshot".
+  [ -n "$stamps" ] || { log "MEGA retention: no complete snapshots found in listing -- skipping prune"; return 0; }
+  keep_ts=$(printf '%s\n' "$stamps" | head -n "$KEEP")
+  # Collapse to one space-separated line first: the bare " $keep_ts " pattern would miss
+  # entries bounded by newlines (and prepend the current timestamp a second time).
+  case " $(echo $keep_ts) " in *" $cur "*) ;; *) keep_ts="$cur
+$keep_ts";; esac
+  while read -r a _sz; do
+    [ -n "$a" ] || continue
+    t=$(echo "$a" | sed -n 's/^state-\([0-9]\+\)\..*/\1/p')
+    [ -n "$t" ] || continue
+    [ "$t" = "$cur" ] && continue
+    case " $(echo $keep_ts) " in *" $t "*) continue;; esac
+    if timeout 60 mega-rm -f "$MEGA_FOLDER/$a" >/dev/null 2>&1; then
+      deleted=$((deleted + 1))
+    else
+      log "WARNING: MEGA retention could not delete $MEGA_FOLDER/$a"
+    fi
+  done < "$listing"
+  log "MEGA retention: deleted $deleted obsolete file(s), kept snapshot timestamp(s): $(echo $keep_ts | tr '\n' ' ')"
+}
+verify_expected() {  # $1 = "<name> <size>" listing file; chunk expectations come from the local
+  # $out/state-$ts.sizes ("<bytes> <name>" per chunk) plus the manifest's own local size. Both
+  # $out and $ts are _save_locked locals (bash dynamic scope).
+  local listing="$1" size name missing=0
+  while read -r size name; do
+    [ -n "$name" ] || continue
+    grep -qx "$name $size" "$listing" || { log "save verify: $name (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
+  done < "$out/state-$ts.sizes"
+  size=$(stat -c %s "$out/state-$ts.done")
+  grep -qx "state-$ts.done $size" "$listing" || { log "save verify: manifest state-$ts.done (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
+  [ "$missing" = 0 ]
 }
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
@@ -281,7 +452,7 @@ PY
 }
 
 _save_locked() (
-  local T0 ts snap out fp x a t keep_ts have want missing nchunks size avail here split_filter tar_status pipeline_rc
+  local T0 ts snap out fp x a t keep_ts nchunks size avail here split_filter tar_status pipeline_rc
   T0=$(date +%s); ts="$(date +%s%N)$(printf '%06d' "$BASHPID")"   # fixed-width stamp: ns + zero-padded PID, so lexicographic order == chronological order; no same-second collisions
   snap="$WORK/snap.$$"; out="$WORK/out.$$"   # per-PID paths: a final save can never collide with an autosave
   OUT="$out"   # cleanup_save (trap) references $OUT from the moment the trap is set; export() below is too late for early failures
@@ -320,16 +491,34 @@ _save_locked() (
         kill -KILL "$pid" 2>/dev/null || true
       done
     fi
+    mega_logout_quiet                   # no-op unless this save logged in to MEGA
     rm -rf "$snap" "$out"
   }
   trap cleanup_save EXIT                 # failed uploads must not fill the runner or outlive final
   # Best-effort removal of this attempt's already-uploaded chunk assets when the snapshot will not
   # be marked complete; otherwise orphans accumulate on the release across repeated failed saves.
   cleanup_ts_assets() {
-    local a
+    local a _sz _nm remote_list
     for a in $(assets 2>/dev/null | grep "^state-$ts\." || true); do
       timeout 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y >/dev/null 2>&1 || true
     done
+    # Same rollback on MEGA: no manifest is ever published for a failed snapshot, so any chunk
+    # left behind is invisible to a reader -- deleting it just keeps the mirror folder tidy.
+    if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+      remote_list="$WORK/mega-cleanup-$ts.listing"
+      if mega_listing > "$remote_list" 2>/dev/null; then
+        while read -r _nm _sz; do
+          case "$_nm" in
+            "state-$ts."*)
+              timeout 60 mega-rm -f "$MEGA_FOLDER/$_nm" >/dev/null 2>&1 \
+                || log "save cleanup: could not delete MEGA $MEGA_FOLDER/$_nm (manifest-less orphan is harmless)" ;;
+          esac
+        done < "$remote_list"
+      else
+        log "save cleanup: could not list MEGA folder for rollback of snapshot $ts"
+      fi
+      rm -f "$remote_list"
+    fi
   }
   avail=$(df --output=avail -k "$WORK" | tail -1 | tr -dc 0-9)
   if [ "$avail" -lt 3145728 ]; then
@@ -372,10 +561,17 @@ _save_locked() (
         || { log "SAVE FAILED: snapshot release neither visible nor creatable"; return 1; }
     fi
   fi
+  # MEGA mirror login happens only once a snapshot will really be streamed (after the
+  # fingerprint-skip return above), and a login failure aborts before anything is uploaded.
+  if ! mega_setup; then
+    log "SAVE FAILED: MEGA mirror unavailable -- snapshot not started, previous snapshot intact"
+    return 1
+  fi
   : > "$out/state-$ts.done"; : > "$out/state-$ts.sizes"
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   split_filter="bash $(printf '%q' "$here/state-upload-chunk.sh")"
   export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT MAX_UPLOADS
+  export MEGA_ENABLED="$MEGA_ACTIVE" MEGA_FOLDER MEGA_UPLOAD_TIMEOUT MEGA_RETRIES
 
   ckpt_status running "Compressing, encrypting and uploading snapshot"
   ckpt_log "Uploading snapshot chunks"
@@ -398,10 +594,17 @@ _save_locked() (
   # snapshot if any failed. The .done manifest is published only after all chunks are confirmed.
   # Workers retry each chunk up to 3 attempts (state-upload-chunk.sh): the wait budget must
   # cover all attempts, or a healthy retry gets killed ~30s in and the snapshot rejected.
-  local upload_wait=$(( 3 * UPLOAD_TIMEOUT + 60 ))
+  # Per-attempt budget is the slower destination's timeout (chunks upload to GitHub and MEGA in
+  # parallel), times that destination's retry count.
+  local per_attempt="$UPLOAD_TIMEOUT" attempts_n=3
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    attempts_n="$MEGA_RETRIES"
+    [ "$MEGA_UPLOAD_TIMEOUT" -gt "$per_attempt" ] && per_attempt="$MEGA_UPLOAD_TIMEOUT"
+  fi
+  local upload_wait=$(( attempts_n * per_attempt + 60 ))
   while find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; do
     if [ "$upload_wait" -le 0 ]; then
-      log "save upload: workers exceeded $((3 * UPLOAD_TIMEOUT + 60))s; stopping the remaining uploads"
+      log "save upload: workers exceeded $((attempts_n * per_attempt + 60))s; stopping the remaining uploads"
       cleanup_ts_assets
       return 1
     fi
@@ -410,21 +613,49 @@ _save_locked() (
   done
   if [ "$pipeline_rc" -ne 0 ] || find "$OUT" -maxdepth 1 -name 'state-*.failed' -print -quit | grep -q .; then
     log "save upload: the stream or at least one chunk failed; the new snapshot will not be marked complete"
+    [ "${MEGA_ACTIVE:-0}" = 1 ] && log "save upload: rolling the partial snapshot back on MEGA as well"
+    echo "::error title=Checkpoint upload failed::a chunk upload failed after retries; snapshot rolled back on both stores, previous snapshot intact"
     cleanup_ts_assets
     return 1
   fi
   ckpt_log "All chunks uploaded; publishing manifest"
   timeout --foreground 60 gh release upload "$TAG" -R "$REPO" --clobber "$out/state-$ts.done" \
-    || { log "save upload: manifest publication failed"; cleanup_ts_assets; return 1; }
-  ckpt_log "Manifest published; verifying release assets"
+    || { log "save upload: GitHub manifest publication failed"; cleanup_ts_assets; return 1; }
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    ckpt_log "Publishing manifest to MEGA"
+    mega_put_retry "$out/state-$ts.done" "$MEGA_FOLDER/" "$out/state-$ts.mega-manifest.log" \
+      || { log "SAVE FAILED: MEGA manifest upload failed after $MEGA_RETRIES attempt(s) -- rolling snapshot $ts back on both stores (previous snapshot intact)"
+           echo "::error title=MEGA mirror failed::manifest upload failed after $MEGA_RETRIES attempt(s); checkpoint rolled back, previous snapshot intact"
+           cleanup_ts_assets; return 1; }
+  fi
+  ckpt_log "Manifests published; verifying remote listings (names + exact sizes)"
 
-  # Verify every streamed chunk and the manifest, not only the files that remain locally.
-  have=$(assets)
-  for want in "state-$ts.done" $(awk '{print $2}' "$out/state-$ts.done"); do
-    echo "$have" | grep -qx "$want" || { log "save verify: asset $want is missing after upload"; missing=1; }
-  done
-  if [ "${missing:-0}" != 0 ]; then cleanup_ts_assets; return 1; fi
-  ckpt_log "Verified against release asset list"
+  # Verify every streamed chunk and the manifest on GitHub by name AND byte size, not only the
+  # files that remain locally. (.sizes holds "<bytes> <name>" per chunk, recorded by the split
+  # filter before each upload started.)
+  local gh_list="$out/state-$ts.gh.listing" mega_list="$out/state-$ts.mega.listing"
+  if ! assets_sizes > "$gh_list"; then
+    log "save verify: could not list GitHub release assets with sizes -- rolling snapshot $ts back"
+    cleanup_ts_assets; return 1
+  fi
+  if ! verify_expected "$gh_list"; then
+    log "save verify: GitHub listing incomplete/mismatched for snapshot $ts -- rolling back"
+    cleanup_ts_assets; return 1
+  fi
+  ckpt_log "Verified against GitHub release (names + sizes)"
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    if ! mega_listing_retry "$mega_list"; then
+      log "save verify: could not list MEGA folder $MEGA_FOLDER after $MEGA_RETRIES attempt(s) -- rolling snapshot $ts back"
+      echo "::error title=MEGA mirror unverifiable::could not list $MEGA_FOLDER after $MEGA_RETRIES attempt(s); checkpoint rolled back, previous snapshot intact"
+      cleanup_ts_assets; return 1
+    fi
+    if ! verify_expected "$mega_list"; then
+      log "save verify: MEGA listing incomplete/mismatched for snapshot $ts -- rolling back (remote listing was: $(head -n 5 "$mega_list" 2>/dev/null | tr '\n' ';'))"
+      echo "::error title=MEGA mirror incomplete::remote listing does not match the local chunk sizes/manifest; checkpoint rolled back, previous snapshot intact"
+      cleanup_ts_assets; return 1
+    fi
+    ckpt_log "Verified against MEGA listing (names + sizes)"
+  fi
   echo "$fp" > "$WORK/last.fp"     # only after a verified upload, so a failure is retried on the next autosave
 
   ckpt_log "Pruning older snapshots"
@@ -440,11 +671,21 @@ $keep_ts";; esac
     [ "$t" = "$ts" ] && continue
     echo "$keep_ts" | grep -qx "$t" || timeout --foreground 30 gh release delete-asset "$TAG" "$a" -R "$REPO" -y || true
   done
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    ckpt_log "Pruning older MEGA snapshots"
+    # Retention is housekeeping on an already-verified snapshot: never fail the checkpoint for it.
+    mega_prune "$ts" "$mega_list" || log "WARNING: MEGA retention prune failed (snapshot itself is complete on both stores)"
+  fi
   nchunks=$(wc -l < "$out/state-$ts.done" | tr -d ' ')
   size=$(awk '{s += $1} END {printf "%.0f", s}' "$out/state-$ts.sizes")
   size=$(numfmt --to=iec-i --suffix=B "$size")
   log "SAVE SUCCESS: snapshot $ts streamed and verified ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
-  ckpt_status success "Checkpoint saved successfully"
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    log "MEGA mirror: snapshot $ts verified in $MEGA_FOLDER (names + sizes)"
+    ckpt_status success "Checkpoint saved to GitHub and MEGA"
+  else
+    ckpt_status success "Checkpoint saved successfully"
+  fi
   ckpt_log "Checkpoint saved successfully ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
 )
 

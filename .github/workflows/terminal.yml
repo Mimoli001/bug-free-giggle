@@ -1,6 +1,18 @@
 # Persistent Codespace-like web terminal on GitHub Actions.
 # Secrets (Settings > Secrets and variables > Actions):
 #   STATE_PASSPHRASE  (required) encrypts snapshots stored in the "terminal-state" release
+#   MEGA_EMAIL + MEGA_PASSWORD (optional pair) mirror every checkpoint to MEGA via the official
+#                     MEGAcmd CLI (installed below from MEGA's signed apt repo). Both unset =
+#                     GitHub-only (previous behaviour); exactly one set fails the run's saves.
+#                     A snapshot counts complete only when BOTH stores hold every chunk + the
+#                     .done manifest at the exact sizes; after MEGA_RETRIES (default 3) failed
+#                     attempts the snapshot is rolled back on both and the next autosave retries.
+#                     Restore stays GitHub-only. Use a dedicated MEGA account WITHOUT MFA
+#                     (non-interactive MEGAcmd login cannot answer an MFA prompt).
+#                     MEGA_FOLDER (optional repo variable) mirror folder, default
+#                     /bug-free-giggle/terminal-state; MEGA_UPLOAD_TIMEOUT (optional variable,
+#                     seconds per chunk attempt, default 300). Retention keeps the newest
+#                     KEEP=3 complete snapshots on MEGA too.
 #   TTYD_PASS         (optional) if set, the web terminal asks for basic auth (user: TTYD_USER or "dev").
 #                     If NOT set the terminal is open: anyone who knows the URL gets a shell. Keep the repo PRIVATE.
 #   TERM_SLOTS        (optional) how many terminals the UI can open, 1..12 (repo variable, default 6).
@@ -84,6 +96,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
+      MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+      MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+      MEGA_FOLDER: ${{ vars.MEGA_FOLDER }}
+      MEGA_UPLOAD_TIMEOUT: ${{ vars.MEGA_UPLOAD_TIMEOUT }}
       TTYD_USER: ${{ secrets.TTYD_USER }}
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -120,6 +136,27 @@ jobs:
         run: |
           [ -n "$STATE_PASSPHRASE" ] || { echo "::error::STATE_PASSPHRASE secret is required"; exit 1; }
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Official MEGAcmd package from MEGA's signed apt repo (same method as mega.io/cmd).
+      # Only when the mirror is configured; a misconfigured or uninstallable mirror fails fast
+      # here instead of silently degrading every later checkpoint to GitHub-only.
+      - name: Install MEGAcmd (MEGA checkpoint mirror)
+        run: |
+          if [ -z "${MEGA_EMAIL}${MEGA_PASSWORD}" ]; then
+            echo "MEGA mirror not configured: set both MEGA_EMAIL and MEGA_PASSWORD secrets to enable it (checkpoints will be GitHub-only)."
+            exit 0
+          fi
+          if [ -z "${MEGA_EMAIL}" ] || [ -z "${MEGA_PASSWORD}" ]; then
+            echo "::error title=MEGA mirror misconfigured::set both MEGA_EMAIL and MEGA_PASSWORD secrets (or neither)"
+            exit 1
+          fi
+          version="$(lsb_release -rs)"
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://mega.nz/keys/MEGA_signing.key | gpg --dearmor | sudo tee /etc/apt/keyrings/meganz-archive-keyring.gpg >/dev/null
+          printf 'Types: deb\nURIs: https://mega.nz/linux/repo/xUbuntu_%s/\nSuites: ./\nSigned-By: /etc/apt/keyrings/meganz-archive-keyring.gpg\n' "$version" | sudo tee /etc/apt/sources.list.d/megaio.sources >/dev/null
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq megacmd
+          command -v mega-put >/dev/null && mega-version
 
       # Run #71 died with "No space left on device" before the session even started: the two big
       # docker images plus the downloaded state snapshot filled the root disk. Always free space
@@ -251,12 +288,13 @@ jobs:
         timeout-minutes: 1
         run: bash .github/terminal/disk.sh reclaim || true
 
-      # The save subprocess is itself bounded (SAVE_TIMEOUT, default 600s); give the step room
-      # for a large state upload after a job timeout. A manual Cancel still force-kills sooner.
+      # The save subprocess is itself bounded (SAVE_TIMEOUT, default 840s); give the step room
+      # for a large state upload (GitHub + MEGA in parallel) after a job timeout. A manual
+      # Cancel still force-kills sooner.
       - name: Final save
         id: finalsave
         if: always() && steps.hold.outputs.saved != 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: bash .github/terminal/terminal.sh final
 
       # Chain when hold's own final save succeeded (chain=true), OR when hold FAILED at its
