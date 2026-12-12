@@ -175,6 +175,7 @@ jobs:
             [ "$sent" = 1 ] || echo "::warning title=Telegram login::bot delivery failed"
           fi
           if [ "$sent" = 1 ]; then
+            echo "::notice title=Telegram login::link sent to your Telegram bot chat; waiting for you to log in"
             {
               echo '### Telegram login'
               echo 'The one-time login link was sent to the configured Telegram admin chat. Complete the login there; this run finishes by itself afterwards.'
