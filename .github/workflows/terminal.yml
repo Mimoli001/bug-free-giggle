@@ -3,12 +3,15 @@
 #   STATE_PASSPHRASE  (required) encrypts snapshots stored in the "terminal-state" release
 #   MEGA_EMAIL + MEGA_PASSWORD (optional pair) mirror every checkpoint to MEGA via the official
 #                     MEGAcmd CLI (installed below from MEGA's signed apt repo). Both unset =
-#                     GitHub-only (previous behaviour); exactly one set fails the run's saves.
-#                     A snapshot counts complete only when BOTH stores hold every chunk + the
-#                     .done manifest at the exact sizes; after MEGA_RETRIES (default 3) failed
-#                     attempts the snapshot is rolled back on both and the next autosave retries.
-#                     Restore stays GitHub-only. Use a dedicated MEGA account WITHOUT MFA
-#                     (non-interactive MEGAcmd login cannot answer an MFA prompt).
+#                     GitHub-only. The GitHub release is authoritative: a checkpoint succeeds
+#                     from GitHub alone (every chunk + .done manifest at exact sizes verified).
+#                     The MEGA mirror is best-effort -- it retries MEGA_RETRIES (default 3)
+#                     times per phase, then logs an error, rolls back only its own partial
+#                     copy, and the checkpoint still succeeds (status notes the mirror failure;
+#                     a manual checkpoint request retries the mirror). Restore is GitHub-only.
+#                     Use a dedicated MEGA account WITHOUT MFA (non-interactive MEGAcmd login
+#                     cannot answer an MFA prompt) -- with MFA on, every mirror attempt fails
+#                     login (now visible in the checkpoint UI log) but saves still succeed.
 #                     MEGA_FOLDER (optional repo variable) mirror folder, default
 #                     /bug-free-giggle/terminal-state; MEGA_UPLOAD_TIMEOUT (optional variable,
 #                     seconds per chunk attempt, default 200). The free tier is 20 GiB, so MEGA

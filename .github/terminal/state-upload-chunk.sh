@@ -87,9 +87,16 @@ printf '%s %s\n' "$bytes" "$FILE" >> "$OUT/state-$TS.sizes"
   if [ "${MEGA_ENABLED:-0}" = 1 ]; then upload_chunk mega & mgpid=$!; fi
   wait "$ghpid" || ghrc=$?
   if [ "${MEGA_ENABLED:-0}" = 1 ]; then wait "$mgpid" || mgrc=$?; fi
-  if [ "$ghrc" -ne 0 ] || [ "$mgrc" -ne 0 ]; then
-    echo "[terminal] chunk $FILE failed (github rc=$ghrc, mega rc=$mgrc)" >&2
-    [ "$mgrc" -ne 0 ] && tail -n 5 "$OUT/$FILE.mega.log" >&2 2>/dev/null || true
+  if [ "$mgrc" -ne 0 ]; then
+    # GitHub is the primary store: a MEGA failure is recorded (.mega-failed marker) for
+    # terminal.sh to report and roll back on the mirror side only -- it must not fail the
+    # chunk, and therefore not the checkpoint.
+    : > "$OUT/$FILE.mega-failed"
+    echo "[terminal] chunk $FILE: MEGA upload failed after $MEGA_RETRIES attempt(s) (rc=$mgrc); GitHub copy unaffected" >&2
+    tail -n 5 "$OUT/$FILE.mega.log" >&2 2>/dev/null || true
+  fi
+  if [ "$ghrc" -ne 0 ]; then
+    echo "[terminal] chunk $FILE failed on GitHub (rc=$ghrc)" >&2
     exit 1
   fi
   exit 0
