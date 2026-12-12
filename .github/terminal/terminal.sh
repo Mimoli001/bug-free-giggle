@@ -1486,6 +1486,8 @@ EOS
 NGX
     cat > "$WORK/nginx-opencode-proxy.conf" <<NGX
       proxy_pass http://opencode_api;
+      # No proxy_cache zone here: API/SSE responses must never be cached. The static-asset
+      # locations in nginx-opencode.conf opt into the opencode_assets cache explicitly.
       proxy_http_version 1.1;
       proxy_set_header Host \$host;
       proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1498,7 +1500,29 @@ NGX
       proxy_set_header Accept-Encoding "";
       proxy_request_buffering off;
       proxy_buffering off;
-      proxy_cache off;
+      proxy_socket_keepalive on;
+      gzip off;
+      client_max_body_size 0;
+      proxy_connect_timeout 5s;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+      send_timeout 86400s;
+NGX
+    # Asset-proxy variant for the static locations in nginx-opencode.conf: same credential
+    # rewrite, but response buffering stays ON — nginx's proxy cache only stores buffered
+    # responses, and the shared conf above must keep buffering off for API/SSE streaming.
+    cat > "$WORK/nginx-opencode-asset-proxy.conf" <<NGX
+      proxy_pass http://opencode_api;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Host \$host;
+      proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection \$opencode_connection;
+      proxy_set_header Authorization "Basic $oc_auth_b64";
+      proxy_cookie_flags ~^opencode_session secure httponly;
+      proxy_set_header Accept-Encoding "";
       proxy_socket_keepalive on;
       gzip off;
       client_max_body_size 0;
@@ -1521,26 +1545,68 @@ NGX
     # Static assets the web UI shell references with ABSOLUTE root paths (/_assets/... etc.)
     # even when the page itself is loaded from /opencode/: route them straight to the service
     # instead of the catch-all browser proxy. No existing service uses these prefixes on the
-    # main host (the terminal UI's assets are all inline in client.html).
+    # main host (the terminal UI's assets are all inline in client.html). These files are
+    # content-hashed/name-versioned, so they are cached hard: immutable for browsers (the
+    # service already sends that; restated here so it can never regress) and in the shared
+    # nginx proxy cache for repeat loads within a run. HTML/API are never cached (above).
     location /_assets/ {
       auth_basic "OpenCode";
       auth_basic_user_file $WORK/htpasswd-opencode;
-      include $WORK/nginx-opencode-proxy.conf;
+      include $WORK/nginx-opencode-asset-proxy.conf;
+      proxy_hide_header Cache-Control;
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+      proxy_cache opencode_assets;
+      proxy_cache_valid 200 302 1y;
+      proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+    }
+    location /assets/ {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      include $WORK/nginx-opencode-asset-proxy.conf;
+      proxy_hide_header Cache-Control;
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+      proxy_cache opencode_assets;
+      proxy_cache_valid 200 302 1y;
+      proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
     }
     location /icons/ {
       auth_basic "OpenCode";
       auth_basic_user_file $WORK/htpasswd-opencode;
-      include $WORK/nginx-opencode-proxy.conf;
+      include $WORK/nginx-opencode-asset-proxy.conf;
+      proxy_hide_header Cache-Control;
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+      proxy_cache opencode_assets;
+      proxy_cache_valid 200 302 1y;
+      proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
     }
     location = /site.webmanifest {
       auth_basic "OpenCode";
       auth_basic_user_file $WORK/htpasswd-opencode;
-      include $WORK/nginx-opencode-proxy.conf;
+      include $WORK/nginx-opencode-asset-proxy.conf;
+      proxy_hide_header Cache-Control;
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+      proxy_cache opencode_assets;
+      proxy_cache_valid 200 302 1y;
+      proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
     }
     location = /social-share.png {
       auth_basic "OpenCode";
       auth_basic_user_file $WORK/htpasswd-opencode;
-      include $WORK/nginx-opencode-proxy.conf;
+      include $WORK/nginx-opencode-asset-proxy.conf;
+      proxy_hide_header Cache-Control;
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+      proxy_cache opencode_assets;
+      proxy_cache_valid 200 302 1y;
+      proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+    }
+    # SPA boot patch (generated below), served same-origin so the app's CSP (script-src 'self')
+    # allows it without weakening the policy. Never cached: it must track the deployed config.
+    location = /opencode/boot-patch.js {
+      auth_basic "OpenCode";
+      auth_basic_user_file $WORK/htpasswd-opencode;
+      alias $WORK/opencode-boot.js;
+      default_type application/javascript;
+      add_header Cache-Control "no-store" always;
     }
     # PTY WebSocket, root-absolute form (when the web UI's server URL is this origin):
     # ticket-only like the /opencode form below — see nginx-opencode-ws.conf.
@@ -1567,6 +1633,79 @@ NGX
       include $WORK/nginx-opencode-ws-web.conf;
     }
 NGX
+    # SPA boot patch for /opencode/: the web UI's router only recognises root-relative routes
+    # ("/", "/server/<id>/session/<id>", ...) and throws "Unrecognised route!" for /opencode.
+    # This same-origin script (injected into the served HTML by sub_filter in the web proxy
+    # conf, allowed by the app CSP's script-src 'self') presents the router with the stripped
+    # path while keeping the browser URL (and refreshes) under /opencode/: it rewrites the
+    # initial URL to the internal form, prefixes router history writes, strips the prefix in a
+    # capture-phase popstate listener (runs before the router re-reads location.pathname),
+    # then — once the app has rendered into #root, i.e. the router already holds its internal
+    # location — restores the /opencode-prefixed URL bar. No-op on non-prefixed paths.
+    cat > "$WORK/opencode-boot.js" <<'EOS'
+(function () {
+  var PREFIX = "/opencode";
+  function isPrefixed(p) { return p === PREFIX || p.indexOf(PREFIX + "/") === 0; }
+  function strip(p) { return p === PREFIX ? "/" : p.slice(PREFIX.length); }
+  var loc = window.location;
+  if (!isPrefixed(loc.pathname)) return;
+  var hist = window.history;
+  var origPush = hist.pushState.bind(hist);
+  var origReplace = hist.replaceState.bind(hist);
+  var ready = false;
+  function currentInternal() {
+    var p = window.location.pathname;
+    return (isPrefixed(p) ? strip(p) : p) + window.location.search + window.location.hash;
+  }
+  function restoreBar() {
+    if (!isPrefixed(window.location.pathname)) {
+      try { origReplace(hist.state, "", PREFIX + currentInternal()); } catch (e) {}
+    }
+  }
+  try { origReplace(hist.state, "", strip(loc.pathname) + loc.search + loc.hash); } catch (e) {}
+  function withPrefix(url) {
+    if (typeof url !== "string") return url;
+    var path = url.split(/[?#]/)[0];
+    if (path.charAt(0) === "/" && !isPrefixed(path)) return PREFIX + url;
+    return url;
+  }
+  hist.pushState = function (state, title, url) { return origPush(state, title, withPrefix(url)); };
+  hist.replaceState = function (state, title, url) {
+    return origReplace(state, title, ready ? withPrefix(url) : url);
+  };
+  window.addEventListener("popstate", function () {
+    if (isPrefixed(window.location.pathname)) {
+      try { origReplace(hist.state, "", currentInternal()); } catch (e) {}
+    }
+    setTimeout(restoreBar, 0);
+  }, true);
+  function arm() {
+    var root = document.getElementById("root");
+    if (!root) return;
+    // Deferred module scripts run before DOMContentLoaded, so on a fast load the app may
+    // already have rendered (and created its router) by the time this runs: restore at once.
+    // Otherwise watch for the first render mutation, which is queued as a microtask after
+    // the synchronous render stack — the router exists by then either way.
+    if (root.childNodes.length > 0) {
+      ready = true;
+      restoreBar();
+      return;
+    }
+    var obs = new MutationObserver(function () {
+      ready = true;
+      obs.disconnect();
+      restoreBar();
+    });
+    obs.observe(root, { childList: true, subtree: true });
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", arm);
+  } else {
+    arm();
+  }
+})();
+EOS
+    chmod 644 "$WORK/opencode-boot.js"
     # PTY WebSocket variant of the proxy conf above: identical streaming/upgrade handling, but the
     # Authorization header is STRIPPED, never injected. The web UI opens this socket with a
     # short-lived ticket (?ticket=..., issued by the authenticated connect-token POST) because a
@@ -1602,6 +1741,12 @@ NGX
     cat > "$WORK/nginx-opencode-web-proxy.conf" <<NGX
       proxy_pass http://opencode_api;
       proxy_redirect ~^/(.*)\$ /opencode/\$1;
+      # Inject the SPA boot patch as the first element of <head> (module bundles run after it,
+      # so the history patch is in place before the router's first read). Same-origin src keeps
+      # the app CSP (script-src 'self') intact; the upstream sends this HTML uncompressed
+      # because the proxy confs above clear Accept-Encoding.
+      sub_filter_once on;
+      sub_filter '<head>' '<head><script src="/opencode/boot-patch.js"></script>';
       proxy_http_version 1.1;
       proxy_set_header Host \$host;
       proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1654,6 +1799,7 @@ NGX
     location /api/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
     location /auth/ { default_type text/plain; return 503 "OpenCode API is unavailable\n"; }
     location /_assets/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
+    location /assets/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
     location /icons/ { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
     location = /site.webmanifest { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
     location = /social-share.png { default_type text/plain; return 503 "OpenCode web UI is unavailable\n"; }
@@ -1835,6 +1981,7 @@ http {
   access_log off;
   client_body_temp_path $WORK/nginx-tmp/body;
   proxy_temp_path $WORK/nginx-tmp/proxy;
+  proxy_cache_path $WORK/nginx-tmp/cache levels=1:2 keys_zone=opencode_assets:10m max_size=1g inactive=30d use_temp_path=off;
   fastcgi_temp_path $WORK/nginx-tmp/fastcgi;
   uwsgi_temp_path $WORK/nginx-tmp/uwsgi;
   scgi_temp_path $WORK/nginx-tmp/scgi;
@@ -1897,6 +2044,7 @@ http {
   access_log off;
   client_body_temp_path $WORK/nginx-tmp/body;
   proxy_temp_path $WORK/nginx-tmp/proxy;
+  proxy_cache_path $WORK/nginx-tmp/cache levels=1:2 keys_zone=opencode_assets:10m max_size=1g inactive=30d use_temp_path=off;
   fastcgi_temp_path $WORK/nginx-tmp/fastcgi;
   uwsgi_temp_path $WORK/nginx-tmp/uwsgi;
   scgi_temp_path $WORK/nginx-tmp/scgi;
