@@ -53,7 +53,7 @@ free)
 reclaim)
   echo "[disk] before reclaim:"; show
   W="${RUNNER_TEMP:-/tmp}/state-work"
-  rm -rf "$W"/dl "$W"/clientbuild "$W"/out.* "$W"/snap.* 2>/dev/null || true
+  rm -rf "$W"/dl "$W"/clientbuild "$W"/out.* "$W"/snap.* "$W/tg-mirror-stage" "$W/tg-restore" "$W"/tg-mirror-*.log "$W/tg-restore.log" 2>/dev/null || true
   docker builder prune -af >/dev/null 2>&1 || true
   docker image prune -f >/dev/null 2>&1 || true
   $SUDO apt-get clean >/dev/null 2>&1 || true

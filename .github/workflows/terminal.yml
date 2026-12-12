@@ -8,6 +8,16 @@
 #   TG_ADMIN_ID       (optional) with TG_BOT_TOKEN, starts the Rust management bot: it sends the links after
 #                     every boot and answers only this numeric Telegram user id. Commands/buttons:
 #                     /links, /status, /save, /restart (fresh run + stop this one), /stop.
+#   TG_API_ID, TG_API_HASH, TG_SESSION_STRING (optional, all three together) enable the Telegram
+#                     checkpoint mirror: after GitHub verification, in the same save, checkpoints
+#                     are also uploaded to a private Telegram channel (created automatically on
+#                     first use, reused after that; newest 10 complete kept there -- GitHub keeps
+#                     its newest 3 as always). Create the API id/hash at my.telegram.org, then run
+#                     the "telegram-login" workflow once to obtain TG_SESSION_STRING (for fully
+#                     automatic storage also set the optional GH_SECRETS_PAT: a fine-grained PAT
+#                     limited to this repo with Secrets read+write). TG_BACKUP_KEEP /
+#                     TG_BACKUP_TITLE / TG_MIRROR_TIMEOUT / TG_MIRROR_RETRY_EVERY repo variables
+#                     can override retention (default 10), channel title, mirror time budget.
 #   CF_API_TOKEN      (optional, recommended) Cloudflare API token. With CF_DOMAIN set, every run creates/reuses a
 #                     named tunnel and (re)writes the DNS record, so the terminal, /files, /browser and /desktop
 #                     are always reachable at https://<CF_SUBDOMAIN or "linux">.<CF_DOMAIN> (e.g. linux.mezd.ir),
@@ -89,6 +99,14 @@ jobs:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+      TG_BACKUP_KEEP: ${{ vars.TG_BACKUP_KEEP }}
+      TG_BACKUP_TITLE: ${{ vars.TG_BACKUP_TITLE }}
+      TG_MIRROR_TIMEOUT: ${{ vars.TG_MIRROR_TIMEOUT }}
+      TG_MIRROR_RETRY_EVERY: ${{ vars.TG_MIRROR_RETRY_EVERY }}
+      TG_RETRIES: ${{ vars.TG_RETRIES }}
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
       CF_EMAIL: ${{ secrets.CF_EMAIL }}
       CF_DOMAIN: mezd.ir
@@ -116,6 +134,27 @@ jobs:
             mrouter
           persist-credentials: false
 
+      # Telethon drives the Telegram checkpoint mirror (user session, not a bot). Installed only
+      # when all three TG_* secrets are set; pinned like the other runtime deps -- bump
+      # deliberately after re-testing telegram-backup.py/telegram-login.py. Non-fatal by design:
+      # an optional dependency hiccup must never take down the GitHub checkpoint path, and pip
+      # runs with a scrubbed environment so job secrets are not in its process environment.
+      - name: Install Telegram mirror dependencies (if configured)
+        run: |
+          missing=""
+          [ -n "$TG_API_ID" ] || missing="$missing TG_API_ID"
+          [ -n "$TG_API_HASH" ] || missing="$missing TG_API_HASH"
+          [ -n "$TG_SESSION_STRING" ] || missing="$missing TG_SESSION_STRING"
+          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION_STRING" ]; then
+            env -i PATH="$PATH" HOME="$HOME" pip install --quiet --user "telethon==1.46.0" \
+              || env -i PATH="$PATH" HOME="$HOME" pip install --quiet "telethon==1.46.0" \
+              || echo "::warning title=Telegram mirror::telethon install failed; the mirror will be skipped"
+            python3 -c 'import telethon' \
+              || echo "::warning title=Telegram mirror::telethon import failed; the mirror will be skipped"
+          elif [ -n "$missing" ] && [ "$missing" != " TG_API_ID TG_API_HASH TG_SESSION_STRING" ]; then
+            echo "::warning title=Telegram mirror partially configured::missing secret(s):$missing; checkpoints go to GitHub only"
+          fi
+
       - name: Preflight + job clock
         run: |
           [ -n "$STATE_PASSPHRASE" ] || { echo "::error::STATE_PASSPHRASE secret is required"; exit 1; }
@@ -136,6 +175,7 @@ jobs:
           fi
 
       - name: Restore state
+        timeout-minutes: 60
         run: bash .github/terminal/terminal.sh restore
 
       - name: Boot containers, web terminal, desktop and tunnel

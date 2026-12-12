@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Minimal gh stub for e2e-telegram.sh: release view/create/upload/download/delete-asset plus
+the paginated assets api listing, backed by a plain directory registry (GH_STUB_REGISTRY)."""
+import fnmatch
+import os
+import shutil
+import sys
+from pathlib import Path
+
+REG = Path(os.environ["GH_STUB_REGISTRY"])
+args = sys.argv[1:]
+
+
+def opt_values(flag):
+    out = []
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args):
+            out.append(args[i + 1])
+    return out
+
+
+def files():
+    if not REG.exists():
+        return []
+    return sorted(p for p in REG.iterdir() if p.is_file())
+
+
+if args[:2] == ["release", "view"]:
+    if REG.exists():
+        if "--json" in args:
+            print("4242")
+        sys.exit(0)
+    print("release not found", file=sys.stderr)
+    sys.exit(1)
+
+if args[:2] == ["release", "create"]:
+    REG.mkdir(parents=True, exist_ok=True)
+    sys.exit(0)
+
+if args[:2] == ["release", "upload"]:
+    REG.mkdir(parents=True, exist_ok=True)
+    src = Path(args[-1])
+    shutil.copyfile(src, REG / src.name)
+    sys.exit(0)
+
+if args[:2] == ["release", "download"]:
+    dest = Path(opt_values("-D")[0])
+    dest.mkdir(parents=True, exist_ok=True)
+    patterns = opt_values("--pattern")
+    matched = False
+    for f in files():
+        if any(fnmatch.fnmatch(f.name, p) for p in patterns):
+            shutil.copyfile(f, dest / f.name)
+            matched = True
+    sys.exit(0 if matched else 1)
+
+if args[:2] == ["release", "delete-asset"]:
+    target = REG / args[-1]
+    if target.exists():
+        target.unlink()
+    sys.exit(0)
+
+if args[:1] == ["api"]:
+    jq = opt_values("--jq")
+    for f in files():
+        if jq and "\\(." in jq[0]:
+            print(f"{f.name} {f.stat().st_size}")
+        else:
+            print(f.name)
+    sys.exit(0)
+
+print(f"gh stub: unhandled {args}", file=sys.stderr)
+sys.exit(2)

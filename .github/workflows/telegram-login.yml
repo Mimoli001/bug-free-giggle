@@ -1,0 +1,163 @@
+# One-shot Telegram user login for the checkpoint mirror (see terminal.yml).
+# Prerequisites (Settings > Secrets and variables > Actions):
+#   TG_API_ID, TG_API_HASH  (required) from https://my.telegram.org -> API development tools.
+#   GH_SECRETS_PAT          (optional, but REQUIRED for fully automatic storage) fine-grained
+#                           PAT for THIS repo with Secrets read+write. With it, the obtained
+#                           TG_SESSION_STRING is stored automatically as a repository secret.
+#                           Without it the session is shown once, only in your browser, for
+#                           manual entry (GITHUB_TOKEN cannot write secrets; a contents-only
+#                           GIT_PAT cannot either -- both are still tried and fail closed).
+#   TG_BOT_TOKEN + TG_ADMIN_ID (required on a PUBLIC repository) the login link is sent as a DM
+#                           to this numeric user id and delivery is verified. On a PRIVATE
+#                           repository the link may instead go to the run summary. With
+#                           neither, this workflow aborts fail-closed instead of publishing
+#                           the one-time link anywhere readable.
+# What happens: a loopback-only page (telegram-login.py) is exposed through a short-lived
+# Cloudflare quick tunnel behind a random one-time token. You enter your phone number, the
+# confirmation code, and your two-step password if the account has one. Nothing sensitive is
+# printed in the workflow log -- the page server suppresses request logging entirely -- and
+# the runner deletes the page as soon as the outcome is reported.
+name: telegram-login
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: telegram-login
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github
+          persist-credentials: false
+
+      - name: Check prerequisites (secret names only, never values)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          missing=0
+          [ -n "$TG_API_ID" ] || { echo "::error title=TG_API_ID missing::set the TG_API_ID secret first (my.telegram.org)"; missing=1; }
+          [ -n "$TG_API_HASH" ] || { echo "::error title=TG_API_HASH missing::set the TG_API_HASH secret first (my.telegram.org)"; missing=1; }
+          exit "$missing"
+
+      # No secrets in this step's environment at all: installers run with a scrubbed env.
+      - name: Install dependencies
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" pip install --quiet --user "telethon==1.46.0" "PyNaCl==1.6.2" \
+            || env -i PATH="$PATH" HOME="$HOME" pip install --quiet "telethon==1.46.0" "PyNaCl==1.6.2"
+          python3 -c 'import telethon, nacl.public'
+          if ! command -v cloudflared >/dev/null; then
+            # Pinned version + sha256 (same asset terminal.sh boot installs): a moving
+            # "latest" URL under sudo is a supply-chain hole. Bump deliberately.
+            curl -fsSL -m 600 --retry 3 -o "$RUNNER_TEMP/cf.deb" \
+              https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-linux-amd64.deb \
+              && printf '%s  %s\n' "463f9762f77350d19cccfa2e8a518f7d69465af9532ef68427c6d1f740c5417d" "$RUNNER_TEMP/cf.deb" | sha256sum -c - \
+              && sudo dpkg -i "$RUNNER_TEMP/cf.deb" >/dev/null
+          fi
+          cloudflared --version
+
+      - name: Temporary Telegram login page
+        timeout-minutes: 18
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+          GIT_PAT: ${{ secrets.GIT_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -uo pipefail
+          token="$(openssl rand -hex 32)"
+          (umask 077; printf '%s' "$token" > "$RUNNER_TEMP/tg-login-token")
+          server_pid=""; cf_pid=""
+          cleanup() {
+            [ -n "$cf_pid" ] && kill "$cf_pid" 2>/dev/null || true
+            [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+            wait "$cf_pid" "$server_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          # Tunnel first: the login page's own clock starts only once the link is deliverable.
+          env -i PATH="$PATH" HOME="$HOME" \
+            cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:8765" \
+            >"$RUNNER_TEMP/cf.log" 2>&1 &
+          cf_pid=$!
+          url=""
+          for _ in $(seq 30); do
+            url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cf.log" 2>/dev/null \
+                  | grep -v '^https://api\.' | head -n 1 || true)
+            [ -n "$url" ] && break
+            if ! kill -0 "$cf_pid" 2>/dev/null; then
+              echo "::error title=Login page::the tunnel exited during startup"
+              tail -n 20 "$RUNNER_TEMP/cf.log" 2>/dev/null | sed 's/^/  /' || true
+              exit 1
+            fi
+            sleep 2
+          done
+          [ -n "$url" ] || { echo "::error title=Login page::the tunnel did not come up"; exit 1; }
+
+          python3 .github/terminal/telegram-login.py \
+            --token-file "$RUNNER_TEMP/tg-login-token" --port 8765 --timeout-seconds 900 \
+            >"$RUNNER_TEMP/tg-login.stdout" 2>"$RUNNER_TEMP/tg-login.stderr" &
+          server_pid=$!
+
+          link="$url/?k=$token"
+          chat="${TG_ADMIN_ID:-$TG_CHAT_ID}"
+          case "$chat" in ''|*[!0-9-]*) chat="";; esac
+          sent=0
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$chat" ]; then
+            # Bot token via a mode-600 curl config file, never argv (same pattern as terminal.sh notify).
+            cfg="$RUNNER_TEMP/.tg-curl.conf"
+            text="Telegram login page (open while the telegram-login workflow is running): $link — enter your phone number, the confirmation code, and your two-step password if asked. Never share this link."
+            chat_clean="${chat//\"/}"; chat_clean="${chat_clean//$'\r'/}"; chat_clean="${chat_clean//$'\n'/}"; chat_clean="${chat_clean//$'\\'/}"
+            text_clean="${text//\"/}"; text_clean="${text_clean//$'\r'/}"; text_clean="${text_clean//$'\n'/}"; text_clean="${text_clean//$'\\'/}"
+            (umask 077; printf 'url = "https://api.telegram.org/bot%s/sendMessage"\ndata-urlencode = "chat_id=%s"\ndata-urlencode = "text=%s"\n' \
+              "$TG_BOT_TOKEN" "$chat_clean" "$text_clean" > "$cfg") 2>/dev/null || true
+            curl -fsS -m 15 -K "$cfg" >/dev/null 2>&1; curl_rc=$?
+            rm -f "$cfg"
+            [ "$curl_rc" -eq 0 ] && sent=1
+            [ "$sent" = 1 ] || echo "::warning title=Telegram login::bot delivery failed"
+          fi
+          if [ "$sent" = 1 ]; then
+            {
+              echo '### Telegram login'
+              echo 'The one-time login link was sent to the configured Telegram admin chat. Complete the login there; this run finishes by itself afterwards.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${REPO_PRIVATE:-false}" = "true" ]; then
+            {
+              echo '### Telegram login'
+              echo "Open this one-time link and complete the login (valid only while this run lasts; never share it): [Telegram login]($link)"
+              echo 'No verified Telegram bot delivery was available, so the link is shown here instead -- this repository is private.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Fail closed: never publish the bearer link on a public repository.
+            echo "::error title=Telegram login::no private delivery path for the login link -- set TG_BOT_TOKEN + TG_ADMIN_ID secrets (or use a private repository); aborting without publishing the link"
+            exit 1
+          fi
+
+          wait "$server_pid"; rc=$?
+          while IFS= read -r line; do echo "$line"; done < "$RUNNER_TEMP/tg-login.stdout"
+          if [ "$rc" -eq 0 ]; then
+            echo "::notice title=Telegram login::session obtained; its value was never printed. The mirror picks it up from the TG_SESSION_STRING secret on the next terminal run."
+            {
+              echo '### Telegram login finished'
+              echo 'A Telegram session was obtained. If automatic secret storage succeeded it is already saved as TG_SESSION_STRING; otherwise you were shown the value in your browser only.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Telegram login::login did not complete (timeout or too many failed attempts); re-run this workflow to try again"
+            sed 's/^/  /' "$RUNNER_TEMP/tg-login.stderr" 2>/dev/null | tail -n 50 || true
+            exit 1
+          fi

@@ -36,6 +36,26 @@ MAX_UPLOADS="${MAX_UPLOADS:-4}"                  # at most four 200 MiB chunks o
 SAVE_EVERY="${SAVE_EVERY:-180}"                  # autosave interval (seconds); unchanged state is skipped, so this is cheap
 SESSION_SECONDS="${SESSION_SECONDS:-20100}"      # 5h35m, leaves room before the 6h cap
 UPLOAD_TIMEOUT="${UPLOAD_TIMEOUT:-170}"          # per upload command; GitHub force-kills everything 5 min after Cancel
+# Optional Telegram checkpoint mirror (an add-on, never a replacement): the GitHub
+# stream/upload/manifest/verify/retention path in _save_locked is completely unchanged. After a
+# snapshot is verified and published on GitHub, save() additionally mirrors it to a private
+# Telegram channel (telegram-backup.py, user session via MTProto -- the Bot API's 50 MB cap and
+# missing channel management make it unusable here). Enabled only when the TG_API_ID +
+# TG_API_HASH + TG_SESSION_STRING secrets are ALL set; unset any of them = GitHub-only, exactly
+# as before. Best-effort, like the former MEGA mirror: GitHub stays authoritative, and a mirror
+# failure only annotates + rolls back the Telegram copy. TG_BACKUP_KEEP (default 10) bounds the
+# complete checkpoints retained in the channel; TG_MIRROR_TIMEOUT is the total mirror budget
+# (download + upload) when no enclosing save cap is known -- inside final/autosave the mirror
+# instead lives within the remaining SAVE_TIMEOUT/SAVE_MAX_SECONDS budget and defers rather
+# than overrunning it; a failed mirror is retried no more often than TG_MIRROR_RETRY_EVERY.
+TG_BACKUP_KEEP="${TG_BACKUP_KEEP:-10}"
+case "$TG_BACKUP_KEEP" in ''|*[!0-9]*) TG_BACKUP_KEEP=10;; esac
+[ "$TG_BACKUP_KEEP" -ge 1 ] && [ "$TG_BACKUP_KEEP" -le 100 ] || TG_BACKUP_KEEP=10
+TG_MIRROR_TIMEOUT="${TG_MIRROR_TIMEOUT:-1200}"
+case "$TG_MIRROR_TIMEOUT" in ''|*[!0-9]*) TG_MIRROR_TIMEOUT=1200;; esac
+[ "$TG_MIRROR_TIMEOUT" -ge 60 ] || TG_MIRROR_TIMEOUT=1200
+TG_MIRROR_RETRY_EVERY="${TG_MIRROR_RETRY_EVERY:-1800}"
+case "$TG_MIRROR_RETRY_EVERY" in ''|*[!0-9]*) TG_MIRROR_RETRY_EVERY=1800;; esac
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
 # NOTE: ~/.9router (db, connect.env, runtime deps), ~/.mrouter (db, runtime deps; its build output
@@ -198,6 +218,338 @@ verify_expected() {  # $1 = "<name> <size>" listing file; chunk expectations com
   grep -Fqx "state-$ts.done $size" "$listing" || { log "save verify: manifest state-$ts.done (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
   [ "$missing" = 0 ]
 }
+# ---------------------------------------------------------------- Telegram mirror (add-on)
+# Everything below runs only AFTER _save_locked has streamed, verified, and retained a snapshot
+# on GitHub exactly as it always has; nothing here feeds back into that path (no chunk is held
+# back, reordered, or re-uploaded on GitHub because of the mirror). Within the same save() call,
+# save() then mirrors every complete GitHub checkpoint that is not yet in the channel (oldest
+# first, so a previously failed checkpoint is backfilled before newer ones supersede it) by
+# downloading the verified release assets and handing them to telegram-backup.py, which owns
+# channel discovery/creation, layout, verification, rollback, and the 10-checkpoint retention
+# inside the channel. The whole mirror runs under the same state lock as the GitHub save, with
+# a hard deadline derived from the enclosing save budget (SAVE_TIMEOUT/SAVE_MAX_SECONDS set by
+# final()/hold(), or TG_MIRROR_TIMEOUT when run standalone): when the budget is exhausted the
+# mirror defers instead of letting an outer timeout kill a GitHub-successful save. Retry
+# bookkeeping lives in $WORK (runner-local, deliberately not snapshotted): tg-mirrored-ts lists
+# (one per line) every snapshot known to be mirrored; attempted-at/newest implement the global
+# TG_MIRROR_RETRY_EVERY throttle. On a fresh runner the markers are absent, so the first
+# successful save preflights (mirror-check, no download) and backfills whatever is missing.
+tg_mirror_configured() {
+  [ -n "${TG_API_ID:-}" ] && [ -n "${TG_API_HASH:-}" ] && [ -n "${TG_SESSION_STRING:-}" ]
+}
+tg_mirror_any_set() {
+  [ -n "${TG_API_ID:-}" ] || [ -n "${TG_API_HASH:-}" ] || [ -n "${TG_SESSION_STRING:-}" ]
+}
+tg_warn_partial_config() {  # once per run: name the missing secret(s), never their values
+  local marker="$WORK/tg-partial-warned" missing=""
+  [ -f "$marker" ] && return 0
+  [ -n "${TG_API_ID:-}" ] || missing="$missing TG_API_ID"
+  [ -n "${TG_API_HASH:-}" ] || missing="$missing TG_API_HASH"
+  [ -n "${TG_SESSION_STRING:-}" ] || missing="$missing TG_SESSION_STRING"
+  log "Telegram mirror: partially configured (missing:$missing) -- GitHub-only until all three secrets are set"
+  echo "::warning title=Telegram mirror partially configured::missing secret(s):$missing; checkpoints go to GitHub only"
+  case "${TG_API_ID:-}" in
+    ''|*[!0-9]*) [ -n "${TG_API_ID:-}" ] && log "Telegram mirror: TG_API_ID is not numeric" ;;
+  esac
+  : > "$marker" 2>/dev/null || true
+}
+_tg_stage_cleanup_force() {
+  [ -n "${TG_STAGE_DIR_CUR:-}" ] && rm -rf "$TG_STAGE_DIR_CUR"
+  [ -n "${TG_LOGF_CUR:-}" ] && rm -f "$TG_LOGF_CUR"
+  return 0
+}
+_tg_stage_cleanup() {  # RETURN-trap backstop, guarded: a RETURN trap also fires for nested
+  # helper calls (log, ckpt_log, ...), and only the mirror/restore wrappers' own returns may clean.
+  case "${FUNCNAME[1]:-}" in
+    tg_mirror_checkpoint|_tg_mirror_checkpoint_body|tg_try_restore_newer|_tg_try_restore_newer_body) ;;
+    *) return 0 ;;
+  esac
+  _tg_stage_cleanup_force
+}
+tg_complete_ts_list() {  # all complete (has .done) snapshot stamps, newest first; nonzero if listing fails
+  assets 2>/dev/null | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps
+}
+tg_expected_sizes() {  # $1 = ts -> "000:<bytes>,001:<bytes>" for its GitHub chunk assets (may be empty)
+  assets_sizes 2>/dev/null | awk -v p="state-$1.enc." '$1 ~ "^" p { n=$1; sub(/^.*\./, "", n); printf "%s%s:%s", sep, n, $2; sep="," }'
+}
+tg_mirror_check() {  # $1 = ts, $2 = expected sizes csv, $3 = timeout secs. 0 = already mirrored.
+  local ts="$1" expect="${2:-}" tmo="${3:-120}" here rc
+  tg_mirror_configured || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 -c 'import telethon' >/dev/null 2>&1 || return 1
+  case "$tmo" in ''|*[!0-9]*) tmo=120;; esac
+  [ "$tmo" -ge 30 ] || tmo=30
+  TG_STAGE_DIR_CUR="" TG_LOGF_CUR="$WORK/tg-mirror-stage.log"
+  set +e
+  TG_CHECKPOINT_TS="$ts" TG_EXPECT_SIZES="$expect" TG_REPO_NAME="$REPO" TG_RELEASE_TAG="$TAG" \
+    TG_BUDGET_SECONDS="$tmo" \
+    timeout --foreground -k 10s "$tmo" python3 "$here/telegram-backup.py" mirror-check 2>&1 \
+    | tee "$WORK/tg-mirror-stage.log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  [ "$rc" -eq 0 ]
+}
+tg_mirror_checkpoint() {  # wrapper: stage cleanup trap across the body (incl. TERM/INT)
+  local _rc=0
+  TG_STAGE_DIR_CUR="$WORK/tg-mirror-stage"; TG_LOGF_CUR="$WORK/tg-mirror-stage.log"
+  trap '_tg_stage_cleanup' RETURN
+  trap '_tg_stage_cleanup_force; exit 143' TERM
+  trap '_tg_stage_cleanup_force; exit 130' INT
+  _tg_mirror_checkpoint_body "$@" || _rc=$?
+  trap - RETURN TERM INT
+  TG_STAGE_DIR_CUR=""; TG_LOGF_CUR=""
+  return "$_rc"
+}
+_tg_mirror_checkpoint_body() {  # $1 = ts, $2 = total budget secs (download + upload). 0 ok, 1 failed.
+  local ts="$1" budget="${2:-$TG_MIRROR_TIMEOUT}" here stage logf rc t0 line
+  local dl_timeout up_timeout expected_bytes avail_kb need_kb elapsed
+  tg_mirror_configured || return 0
+  case "$budget" in ''|*[!0-9]*) budget="$TG_MIRROR_TIMEOUT";; esac
+  [ "$budget" -ge 60 ] || budget=60
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  stage="$TG_STAGE_DIR_CUR"; logf="$TG_LOGF_CUR"
+  rm -rf "$stage"; mkdir -p "$stage"
+  ckpt_status running "Mirroring checkpoint to Telegram"
+  if ! python3 -c 'import telethon' >/dev/null 2>&1; then
+    log "Telegram mirror: telethon is not installed -- skipping mirror of $ts (the workflow installs it when the TG_* secrets are set)"
+    echo "::warning title=Telegram mirror unavailable::telethon not installed; checkpoint saved to GitHub only"
+    ckpt_status success "Checkpoint saved to GitHub (Telegram mirror unavailable)"
+    ckpt_log "Telegram mirror skipped: telethon not installed -- GitHub checkpoint OK"
+    return 1
+  fi
+  # Disk preflight: the stage holds a full copy of the encrypted snapshot (the fixed stage path
+  # bounds any killed attempt to one copy; the trap above removes it on TERM/return paths).
+  expected_bytes=$(assets_sizes 2>/dev/null | awk -v p="state-$ts.enc." '$1 ~ "^" p { s+=$2 } END { printf "%d", s }' || true)
+  case "$expected_bytes" in ''|*[!0-9]*) expected_bytes=0;; esac
+  if [ "$expected_bytes" -gt 0 ]; then
+    avail_kb=$(df --output=avail -k "$WORK" | tail -1 | tr -dc 0-9)
+    need_kb=$(( expected_bytes / 1024 + 2097152 ))
+    case "$avail_kb" in ''|*[!0-9]*) avail_kb=0;; esac
+    if [ "$avail_kb" -lt "$need_kb" ]; then
+      log "Telegram mirror: not enough free disk for staging snapshot $ts (need ~$(( need_kb / 1024 )) MiB) -- deferring mirror, GitHub checkpoint unaffected"
+      echo "::warning title=Telegram mirror deferred::insufficient free disk to stage $ts; checkpoint saved to GitHub only"
+      ckpt_status success "Checkpoint saved to GitHub (Telegram mirror deferred: disk)"
+      ckpt_log "Telegram mirror deferred: insufficient disk for staging -- GitHub checkpoint OK"
+      return 1
+    fi
+  fi
+  ckpt_log "Mirroring checkpoint to Telegram (private channel)"
+  t0=$(date +%s)
+  dl_timeout=$(( budget / 3 ))
+  [ "$dl_timeout" -ge 30 ] || dl_timeout=30
+  [ "$dl_timeout" -le "$budget" ] || dl_timeout="$budget"
+  # Source of truth for the mirror is the verified GitHub copy itself: download the very assets
+  # _save_locked published (live log via tee), re-check them against the .done sha256 manifest,
+  # then hand the staging dir to telegram-backup.py. Secrets travel only via the inherited env.
+  set +e
+  timeout --foreground -k 30s "$dl_timeout" gh release download "$TAG" -R "$REPO" \
+    -D "$stage" --pattern "state-$ts.enc.*" --pattern "state-$ts.done" 2>&1 | tee "$logf"
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -eq 0 ]; then
+    ( cd "$stage" && sha256sum -c "state-$ts.done" ) 2>&1 | tee -a "$logf"
+    rc=${PIPESTATUS[0]}
+  fi
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    log "Telegram mirror: could not download/verify GitHub assets for $ts -- mirror skipped, GitHub checkpoint unaffected"
+    echo "::warning title=Telegram mirror failed::could not download verified GitHub assets for $ts; checkpoint saved to GitHub only"
+    ckpt_status success "Checkpoint saved to GitHub (Telegram mirror download failed)"
+    ckpt_log "Telegram mirror failed: GitHub assets could not be downloaded/verified -- GitHub checkpoint OK"
+    return 1
+  fi
+  elapsed=$(( $(date +%s) - t0 ))
+  up_timeout=$(( budget - elapsed ))
+  if [ "$up_timeout" -lt 30 ]; then
+    log "Telegram mirror: time budget exhausted downloading $ts -- deferring upload, GitHub checkpoint unaffected"
+    echo "::warning title=Telegram mirror deferred::time budget exhausted before upload of $ts; checkpoint saved to GitHub only"
+    ckpt_status success "Checkpoint saved to GitHub (Telegram mirror deferred: budget)"
+    ckpt_log "Telegram mirror deferred: download consumed the mirror budget -- GitHub checkpoint OK"
+    return 1
+  fi
+  set +e
+  TG_CHECKPOINT_TS="$ts" TG_STAGE_DIR="$stage" TG_BACKUP_KEEP="$TG_BACKUP_KEEP" \
+    TG_REPO_NAME="$REPO" TG_RELEASE_TAG="$TAG" TG_BUDGET_SECONDS="$up_timeout" \
+    timeout --foreground -k 30s "$up_timeout" \
+    python3 "$here/telegram-backup.py" mirror 2>&1 | tee "$logf"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    log "Telegram mirror FAILED for $ts (rc=$rc); GitHub checkpoint unaffected, Telegram partial copy rolled back where reachable"
+    echo "::warning title=Telegram mirror failed::checkpoint $ts saved to GitHub only; will retry on a later autosave"
+    ckpt_status success "Checkpoint saved to GitHub (Telegram mirror failed)"
+    ckpt_log "Telegram mirror failed for this checkpoint -- saved to GitHub only; will retry on a later autosave"
+    return 1
+  fi
+  log "Telegram mirror: checkpoint $ts mirrored in $(( $(date +%s) - t0 ))s"
+  ckpt_status success "Checkpoint saved (GitHub + Telegram)"
+  ckpt_log "Checkpoint saved to GitHub and mirrored to Telegram in $(( $(date +%s) - t0 ))s"
+  return 0
+}
+tg_maybe_mirror_checkpoint() {  # $1 = epoch deadline for all mirror work; never fails the save
+  if ! tg_mirror_configured; then
+    tg_mirror_any_set && tg_warn_partial_config
+    return 0
+  fi
+  local deadline="${1:-0}" _rc=0 _saved_lock_wait="${LOCK_WAIT:-90}" _wait=0
+  case "$deadline" in ''|*[!0-9]*) deadline=$(( $(date +%s) + TG_MIRROR_TIMEOUT )) ;; esac
+  # Hold the state lock across the whole mirror (stage, markers, upload, retention): two
+  # mirrors must never interleave, and retention must never see another mirror's in-flight
+  # (manifest-less) group as deletable. The GitHub part of this save already released it.
+  # The lock wait itself is bounded by the same deadline, never beyond it.
+  _wait=$(( deadline - $(date +%s) ))
+  if [ "$_wait" -lt 10 ]; then
+    log "Telegram mirror: time budget exhausted before mirror lock -- deferring to a later autosave"
+    return 0
+  fi
+  [ "$_wait" -le 1800 ] || _wait=1800
+  LOCK_WAIT="$_wait"
+  if ! lock_acquire; then
+    LOCK_WAIT="$_saved_lock_wait"
+    log "Telegram mirror: save lock busy -- deferring mirror to a later autosave"
+    return 0
+  fi
+  LOCK_WAIT="$_saved_lock_wait"
+  _tg_maybe_mirror_locked "$deadline" || _rc=$?
+  rm -rf "$WORK/state.lock.d"
+  return 0
+}
+_tg_maybe_mirror_locked() {  # $1 = deadline epoch; caller holds the state lock
+  local deadline="$1" now all="" pending="" ts newest_gh="" fresh=0
+  local mirrored_file="$WORK/tg-mirrored-ts" attempted_at=0 attempted_newest="" expect="" budget=0 check_tmo=0
+  [ -f "$mirrored_file" ] || fresh=1
+  all=$(tg_complete_ts_list) || all=""
+  if [ -z "$all" ]; then
+    log "Telegram mirror: no complete GitHub snapshot to mirror yet"
+    return 0
+  fi
+  newest_gh=$(printf '%s\n' "$all" | head -n 1)
+  # Pending = complete GitHub checkpoints not yet known mirrored, oldest first (backfill
+  # before superseding). GitHub retention bounds this list; the channel check below also
+  # catches anything a previous runner already uploaded.
+  for ts in $(printf '%s\n' "$all" | tac); do
+    if [ -f "$mirrored_file" ] && grep -qx "$ts" "$mirrored_file" 2>/dev/null; then continue; fi
+    pending="$pending $ts"
+  done
+  [ -n "$pending" ] || return 0
+  now=$(date +%s)
+  attempted_at=$(cat "$WORK/tg-mirror-attempted-at" 2>/dev/null || true)
+  case "$attempted_at" in ''|*[!0-9]*) attempted_at=0;; esac
+  attempted_newest=$(cat "$WORK/tg-mirror-attempted-newest" 2>/dev/null || true)
+  if [ "$attempted_newest" = "$newest_gh" ] && [ "$attempted_at" -gt 0 ] \
+     && [ $(( now - attempted_at )) -ge 0 ] && [ $(( now - attempted_at )) -lt "$TG_MIRROR_RETRY_EVERY" ]; then
+    log "Telegram mirror: retry of pending checkpoint(s)$pending deferred for $(( TG_MIRROR_RETRY_EVERY - (now - attempted_at) ))s"
+    return 0
+  fi
+  printf '%s\n' "$now" > "$WORK/tg-mirror-attempted-at" 2>/dev/null || true
+  printf '%s\n' "$newest_gh" > "$WORK/tg-mirror-attempted-newest" 2>/dev/null || true
+  for ts in $pending; do
+    now=$(date +%s)
+    budget=$(( deadline - now ))
+    if [ "$budget" -lt 60 ]; then
+      log "Telegram mirror: time budget exhausted -- deferring $ts (checkpoint is safe on GitHub)"
+      ckpt_log "Telegram mirror deferred: save time budget exhausted -- GitHub checkpoint OK"
+      break
+    fi
+    if [ "$fresh" = 1 ]; then
+      # Fresh runner: a previous runner may already have mirrored this checkpoint. The
+      # preflight (no download) avoids re-transferring the whole snapshot just to skip it.
+      expect=$(tg_expected_sizes "$ts" || true)
+      check_tmo=$budget; [ "$check_tmo" -gt 120 ] && check_tmo=120
+      if tg_mirror_check "$ts" "$expect" "$check_tmo"; then
+        grep -qx "$ts" "$mirrored_file" 2>/dev/null || printf '%s\n' "$ts" >> "$mirrored_file" 2>/dev/null || true
+        continue
+      fi
+      now=$(date +%s); budget=$(( deadline - now ))
+      [ "$budget" -ge 60 ] || break
+    fi
+    if tg_mirror_checkpoint "$ts" "$budget"; then
+      grep -qx "$ts" "$mirrored_file" 2>/dev/null || printf '%s\n' "$ts" >> "$mirrored_file" 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+
+# Dual-source restore selection. Returns 0 only when a Telegram checkpoint strictly newer
+# than GitHub's ($1, possibly empty = any) was downloaded, verified, decrypted, and extracted;
+# 2 when Telegram candidates existed but every attempt failed (the caller refuses an empty
+# boot when GitHub has no complete snapshot); 1 for every ordinary fallback (unconfigured, no
+# channel, nothing complete, Telegram not newer). Ties keep GitHub (the authoritative copy).
+# Candidates are tried newest-first (up to 3, excluding $2 / TG_TRIED_CSV): a failed download,
+# hash, or extract moves on to the next older Telegram checkpoint. STATE_DIR is wiped before
+# each extract and after a failed one, so torn state never leaks into the fallback.
+TG_TRIED_CSV=""
+tg_try_restore_newer() {  # wrapper: stage cleanup trap across the body (incl. TERM/INT)
+  local _rc=0
+  TG_STAGE_DIR_CUR="$WORK/tg-restore"; TG_LOGF_CUR="$WORK/tg-restore.log"
+  trap '_tg_stage_cleanup' RETURN
+  trap '_tg_stage_cleanup_force; exit 143' TERM
+  trap '_tg_stage_cleanup_force; exit 130' INT
+  _tg_try_restore_newer_body "$@" || _rc=$?
+  trap - RETURN TERM INT
+  TG_STAGE_DIR_CUR=""; TG_LOGF_CUR=""
+  return "$_rc"
+}
+_tg_try_restore_newer_body() {  # $1 = GitHub newest ts ("" = any), $2 = exclude csv
+  local gh_ts="${1:-}" exclude="${2:-}" here tgdir logf rc tts try cand_failed=0 src=0
+  tg_mirror_configured || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if ! python3 -c 'import telethon' >/dev/null 2>&1; then
+    log "restore: telethon is not installed; restoring from GitHub only"
+    return 1
+  fi
+  tgdir="$TG_STAGE_DIR_CUR"; logf="$TG_LOGF_CUR"
+  rm -rf "$tgdir"; mkdir -p "$tgdir"
+  log "restore: checking Telegram mirror for a newer checkpoint"
+  for try in 1 2 3; do
+    # One connection does selection + download (restore-select): it downloads only when the
+    # candidate is strictly newer than $gh_ts, and writes the candidate stamp to ts.txt
+    # before downloading so failures below can exclude exactly that checkpoint and retry older.
+    set +e
+    TG_RESTORE_STAGE_DIR="$tgdir" TG_GITHUB_TS="$gh_ts" TG_RESTORE_EXCLUDE="$exclude" \
+      TG_REPO_NAME="$REPO" TG_RELEASE_TAG="$TAG" TG_BUDGET_SECONDS="$TG_MIRROR_TIMEOUT" \
+      timeout --foreground -k 30s "$(( TG_MIRROR_TIMEOUT + 30 ))" \
+      python3 "$here/telegram-backup.py" restore-select 2>&1 | tee "$logf"
+    rc=${PIPESTATUS[0]}
+    set -e
+    tts=$(cat "$tgdir/ts.txt" 2>/dev/null || true)
+    if [ "$rc" -eq 3 ]; then
+      [ "$cand_failed" = 1 ] && return 2
+      log "restore: no newer complete Telegram checkpoint; restoring from GitHub only"
+      return 1
+    fi
+    case "$tts" in ''|*[!0-9]*)
+      log "restore: Telegram check failed (rc=$rc) -- restoring from GitHub only"
+      rm -rf "$tgdir"
+      return 1 ;;
+    esac
+    exclude="${exclude:+$exclude,}$tts"; TG_TRIED_CSV="$exclude"
+    if [ "$rc" -ne 0 ]; then
+      log "restore: Telegram download of $tts failed (rc=$rc); trying older Telegram checkpoint"
+      cand_failed=1; rm -rf "$tgdir"; mkdir -p "$tgdir"; continue
+    fi
+    log "restore: Telegram checkpoint $tts is newer than GitHub ${gh_ts:-<none>} -- restoring from Telegram"
+    set +e
+    ( cd "$tgdir" && sha256sum -c "state-$tts.done" ) 2>&1 | tee -a "$logf"
+    src=${PIPESTATUS[0]}
+    set -e
+    if [ "$src" -ne 0 ]; then
+      log "restore: Telegram snapshot $tts failed sha256 verification; trying older Telegram checkpoint"
+      cand_failed=1; rm -rf "$tgdir"; mkdir -p "$tgdir"; continue
+    fi
+    $SUDO find "$STATE_DIR" -mindepth 1 -delete
+    if cat "$tgdir"/state-"$tts".enc.* | dec | zstd -d | $SUDO tar --ignore-zeros -x -C "$STATE_DIR"; then
+      rm -rf "$tgdir" "$logf"
+      log "RESTORE SUCCESS: Telegram snapshot $tts restored (sha256 verified)"
+      return 0
+    fi
+    log "restore: Telegram snapshot $tts failed to decrypt/extract; trying older Telegram checkpoint"
+    $SUDO find "$STATE_DIR" -mindepth 1 -delete
+    cand_failed=1; rm -rf "$tgdir"; mkdir -p "$tgdir"
+  done
+  [ "$cand_failed" = 1 ] && return 2
+  return 1
+}
+
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
 # The branch holds one parentless commit with the currently reachable URL; a frozen page polls
 # raw.githubusercontent.com, which sends CORS headers. Only publish when basic auth protects the
@@ -225,7 +577,7 @@ publish_live() {
 restore() {
   : "${STATE_PASSPHRASE:?}"; need zstd zstd
   $SUDO rm -f "$STATE_DIR.restored"; $SUDO mkdir -p "$STATE_DIR"
-  local stamps="" ts ok=0 names="" release_exists="" listed=0 try err err_lc
+  local stamps="" ts ok=0 names="" release_exists="" listed=0 try err err_lc gh_newest="" tg_rc=0
   # Distinguish three cases that used to be conflated (and once bricked every later run):
   # (a) no release at all -> genuine first run, boot empty;
   # (b) release exists but cannot be listed after retries -> refuse empty boot (complete snapshots
@@ -257,7 +609,23 @@ restore() {
   else
     log "restore: no snapshot found — this is a first run (nothing to restore)"
   fi
-  if [ -n "$stamps" ]; then
+  # Dual-source check (additive): both stores are consulted on every boot when the mirror is
+  # configured. Telegram wins only when strictly newer; on a tie GitHub wins; on any Telegram
+  # failure the GitHub loop below runs exactly as before. (When the GitHub listing itself is
+  # unreachable this function is never reached -- the refusal above stands, because restoring a
+  # possibly-older Telegram copy then saving would overwrite a newer GitHub snapshot.)
+  gh_newest=$(printf '%s\n' "$stamps" | head -n 1)
+  TG_TRIED_CSV=""
+  tg_rc=0; tg_try_restore_newer "$gh_newest" || tg_rc=$?
+  if [ "$tg_rc" -eq 0 ]; then ok=1;
+  elif [ "$tg_rc" -eq 2 ] && [ -z "$stamps" ]; then
+    # Telegram had a complete checkpoint but every attempt failed, and GitHub has none:
+    # booting empty would mark the state restored and bury the only copy -- refuse instead.
+    log "restore: Telegram checkpoint(s) could not be restored and GitHub has no complete snapshot -- refusing empty boot"
+    echo "::error title=Restore failed::Telegram checkpoint download/extract failed and GitHub has no complete snapshot; refusing empty boot (rerun to retry)"
+    exit 1
+  fi
+  if [ "$ok" != 1 ] && [ -n "$stamps" ]; then
     for ts in $stamps; do
       log "restore: trying snapshot $ts"
       $SUDO find "$STATE_DIR" -mindepth 1 -delete
@@ -273,7 +641,19 @@ restore() {
       log "restore: snapshot $ts failed — trying older"
     done
     rm -rf "$WORK/dl"
-    [ "$ok" = 1 ] || { log "RESTORE FAILED: no snapshot could be restored (wrong STATE_PASSPHRASE?)"; echo "::error title=Restore failed::no snapshot could be restored — check STATE_PASSPHRASE"; exit 1; }
+    if [ "$ok" != 1 ]; then
+      # Last resort (additive): every GitHub snapshot failed verification/decrypt -- try the
+      # newest Telegram checkpoint not already attempted, whatever its stamp, before giving up.
+      log "restore: all GitHub snapshots failed -- trying Telegram as last resort"
+      tg_rc=0; tg_try_restore_newer "" "${TG_TRIED_CSV:-}" || tg_rc=$?
+      if [ "$tg_rc" -eq 0 ]; then
+        ok=1; log "RESTORE SUCCESS: Telegram snapshot restored as last resort after GitHub failures"
+      else
+        log "RESTORE FAILED: no snapshot could be restored (wrong STATE_PASSPHRASE?)"
+        echo "::error title=Restore failed::no snapshot could be restored — check STATE_PASSPHRASE"
+        exit 1
+      fi
+    fi
   fi
   $SUDO mkdir -p "$STATE_DIR"/{workspaces,persist,opencode/share,opencode/config,opencode/state,opentunnel,claude,codex,qoder}
   $SUDO mkdir -p "$STATE_DIR/persist"/{9router,mrouter,gh}   # tool configs live in the already-persisted /persist
@@ -620,7 +1000,8 @@ save() {
   # This keeps the next boot faithful even when the latest usable snapshot is an autosave.
   snapshot_sessions
   ckpt_log "Terminal sessions captured"
-  local rc=0
+  local rc=0 save_t0 tg_deadline=0 tg_cap=0
+  save_t0=$(date +%s)
   set +e
   (
     set -e     # explicit: any failing step inside must abort this save immediately
@@ -642,6 +1023,24 @@ save() {
       *) ckpt_status failed "Checkpoint failed; previous snapshot intact" ;;
     esac
     ckpt_log "Checkpoint FAILED (rc=$rc); previous snapshot intact"
+  fi
+  # Additive Telegram mirror: only after the GitHub checkpoint above has fully succeeded
+  # (published, verified, retained -- all unchanged), and never allowed to turn that success
+  # into a failure. It receives a hard deadline inside the enclosing save budget
+  # (SAVE_TIMEOUT from final(), SAVE_MAX_SECONDS from hold(); TG_MIRROR_TIMEOUT when run
+  # standalone directly) minus a 90s reserve for rollback/logging, so an outer timeout can
+  # never kill the save mid-mirror and flip a good GitHub checkpoint to a failed step.
+  # Unconfigured (any TG_* secret unset) this is a no-op and the save behaves exactly as it
+  # did before the mirror existed.
+  if [ "$rc" -eq 0 ]; then
+    tg_cap="${SAVE_TIMEOUT:-${SAVE_MAX_SECONDS:-0}}"
+    case "$tg_cap" in ''|*[!0-9]*) tg_cap=0;; esac
+    if [ "$tg_cap" -gt 0 ]; then
+      tg_deadline=$(( save_t0 + tg_cap - 90 ))
+    else
+      tg_deadline=$(( $(date +%s) + TG_MIRROR_TIMEOUT ))
+    fi
+    tg_maybe_mirror_checkpoint "$tg_deadline" || true
   fi
   return "$rc"
 }
@@ -1989,7 +2388,10 @@ NGX
   # tunnel
   local cf_ok=1
   if ! command -v cloudflared >/dev/null; then
-    if ! { curl -fsSL -m 600 --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+    # Pinned version + sha256 (verified 2026.12.0 asset): a moving "latest" URL installed with
+    # sudo is a supply-chain hole. Bump deliberately after re-testing the tunnel.
+    if ! { curl -fsSL -m 600 --retry 3 -o "$WORK/cf.deb" https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-linux-amd64.deb \
+           && printf '%s  %s\n' "463f9762f77350d19cccfa2e8a518f7d69465af9532ef68427c6d1f740c5417d" "$WORK/cf.deb" | sha256sum -c - >/dev/null \
            && $SUDO dpkg -i "$WORK/cf.deb" >/dev/null; }; then
       # Degrade, don't abort boot: terminal/files/browser are healthy without a public tunnel.
       cf_ok=0
@@ -2163,7 +2565,7 @@ final() {   # usage: final [fromhold]
   fi
   # A killed parent cannot run its own EXIT trap. Remove stale artifacts only after every old
   # worker has stopped, so no marker or uploader can race the new final save.
-  rm -rf "$WORK"/out.* "$WORK"/snap.*
+  rm -rf "$WORK"/out.* "$WORK"/snap.* "$WORK/tg-mirror-stage" "$WORK/tg-restore" "$WORK"/tg-mirror-*.log "$WORK/tg-restore.log"
   log "final: capturing terminal cwd/app state, stopping container, then saving the final snapshot"
   # Quiesce the host files-server before the tar: it accepts writes for the whole save, and a
   # write landing after tar passed its path would return HTTP 200 yet be missing from the snapshot
@@ -2180,7 +2582,7 @@ final() {   # usage: final [fromhold]
   # No SAVE_ANYWAY here: proceeding while another save holds the lock lets two retention passes
   # delete each other's snapshots. Wait generously for the other save (dead owners are reaped by
   # lock_acquire); -k escalates a wedged save to KILL so the step fails cleanly instead of hanging.
-  if LOCK_WAIT=240 FORCE_SAVE=1 timeout -k 30s "${SAVE_TIMEOUT:-840}" bash "$0" save; then
+  if LOCK_WAIT=240 FORCE_SAVE=1 SAVE_TIMEOUT="${SAVE_TIMEOUT:-840}" timeout -k 30s "${SAVE_TIMEOUT:-840}" bash "$0" save; then
     log "FINAL SAVE SUCCESSFUL: the next run will restore this snapshot"
     echo "::notice title=State saved::Final snapshot uploaded successfully — the next run will continue from it."
     { echo "### State saved successfully"; echo "Final snapshot uploaded and verified; the next run restores from it. No action needed."; } \
@@ -2223,7 +2625,7 @@ hold() {
     if [ "$want" = 1 ]; then
       # Manual requests always force a fresh snapshot and stream stage logs to the UI; routine
       # autosaves keep the fingerprint-skip behaviour and stay silent in the UI.
-      if [ "$manual" = 1 ]; then CHECKPOINT_LOG=1 FORCE_SAVE=1 setsid bash "$0" save & else setsid bash "$0" save & fi
+      if [ "$manual" = 1 ]; then CHECKPOINT_LOG=1 FORCE_SAVE=1 SAVE_MAX_SECONDS="${SAVE_MAX_SECONDS:-900}" setsid bash "$0" save & else SAVE_MAX_SECONDS="${SAVE_MAX_SECONDS:-900}" setsid bash "$0" save & fi
       spid=$!        # own process group, so Cancel can kill the whole save pipeline
       # Poll instead of one unbounded wait: a wedged autosave must never carry the session past its
       # deadline (or the job's 6h cap), because the final save and the chained next run depend on

@@ -1,0 +1,36 @@
+# Regression tests for the terminal scripts (unit tests against the fake Telethon in
+# .github/terminal/tests/fake_telethon, plus the stubbed-gh e2e harness for terminal.sh's
+# checkpoint/restore glue). No network or real Telegram/GitHub access is used.
+name: terminal-tests
+
+on:
+  push:
+    paths:
+      - ".github/terminal/**"
+      - ".github/workflows/terminal.yml"
+      - ".github/workflows/terminal-tests.yml"
+      - ".github/workflows/telegram-login.yml"
+  pull_request:
+    paths:
+      - ".github/terminal/**"
+      - ".github/workflows/terminal.yml"
+      - ".github/workflows/terminal-tests.yml"
+      - ".github/workflows/telegram-login.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Shell syntax
+        run: for f in .github/terminal/*.sh; do bash -n "$f"; done
+      - name: Unit tests (fake Telethon)
+        run: python3 -m unittest discover -s .github/terminal/tests
+      - name: E2E telegram mirror harness (stubbed gh + fake Telethon)
+        run: bash .github/terminal/tests/e2e-telegram.sh
