@@ -11,8 +11,12 @@
 #                     (non-interactive MEGAcmd login cannot answer an MFA prompt).
 #                     MEGA_FOLDER (optional repo variable) mirror folder, default
 #                     /bug-free-giggle/terminal-state; MEGA_UPLOAD_TIMEOUT (optional variable,
-#                     seconds per chunk attempt, default 300). Retention keeps the newest
-#                     KEEP=3 complete snapshots on MEGA too.
+#                     seconds per chunk attempt, default 300). The free tier is 20 GiB, so MEGA
+#                     retention is quota-aware: MEGA_KEEP (optional variable, default 2) newest
+#                     complete snapshots are kept there (GitHub keeps KEEP=3). A pre-upload
+#                     mega-df check estimates the snapshot from the newest one on MEGA and, only
+#                     if it cannot fit, pre-prunes the excess beyond MEGA_KEEP (never below it);
+#                     snapshots inside the keep-set are deleted only after the new one verifies.
 #   TTYD_PASS         (optional) if set, the web terminal asks for basic auth (user: TTYD_USER or "dev").
 #                     If NOT set the terminal is open: anyone who knows the URL gets a shell. Keep the repo PRIVATE.
 #   TERM_SLOTS        (optional) how many terminals the UI can open, 1..12 (repo variable, default 6).
@@ -101,6 +105,7 @@ jobs:
       MEGA_FOLDER: ${{ vars.MEGA_FOLDER }}
       MEGA_UPLOAD_TIMEOUT: ${{ vars.MEGA_UPLOAD_TIMEOUT }}
       MEGA_RETRIES: ${{ vars.MEGA_RETRIES }}
+      MEGA_KEEP: ${{ vars.MEGA_KEEP }}
       TTYD_USER: ${{ secrets.TTYD_USER }}
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

@@ -54,6 +54,13 @@ case "$MEGA_LOGIN_TIMEOUT" in ''|*[!0-9]*) MEGA_LOGIN_TIMEOUT=180;; esac
 MEGA_RETRIES="${MEGA_RETRIES:-3}"                  # login/mkdir/upload/list attempts before giving up
 case "$MEGA_RETRIES" in ''|*[!0-9]*) MEGA_RETRIES=3;; esac
 [ "$MEGA_RETRIES" -ge 1 ] || MEGA_RETRIES=3
+# The free MEGA tier is 20 GiB, so the mirror keeps fewer snapshots than GitHub ($KEEP=3):
+# newest MEGA_KEEP complete snapshots. Within that keep-set a snapshot is deleted only after
+# the new one is verified; the quota guard may pre-prune only the excess beyond MEGA_KEEP
+# (never below it) when the account is too full to upload at all. Raise after a plan upgrade.
+MEGA_KEEP="${MEGA_KEEP:-2}"
+case "$MEGA_KEEP" in ''|*[!0-9]*) MEGA_KEEP=2;; esac
+[ "$MEGA_KEEP" -ge 1 ] || MEGA_KEEP=2
 MEGA_ACTIVE=0                                      # 1 only while this save is logged in to MEGA
 LANG_ENV="C.UTF-8"
 # Heavy, regenerable directories are not worth snapshotting (override: STATE_EXCLUDES="" to keep everything).
@@ -303,7 +310,7 @@ mega_prune() {  # $1 = current timestamp, $2 = verified "<name> <size>" listing 
   stamps=$(awk '{print $1}' "$listing" | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps)
   # Never prune from an unparseable listing: that would read as "keep only the current snapshot".
   [ -n "$stamps" ] || { log "MEGA retention: no complete snapshots found in listing -- skipping prune"; return 0; }
-  keep_ts=$(printf '%s\n' "$stamps" | head -n "$KEEP")
+  keep_ts=$(printf '%s\n' "$stamps" | head -n "$MEGA_KEEP")
   # Collapse to one space-separated line first: the bare " $keep_ts " pattern would miss
   # entries bounded by newlines (and prepend the current timestamp a second time).
   case " $(echo $keep_ts) " in *" $cur "*) ;; *) keep_ts="$cur
@@ -333,6 +340,92 @@ verify_expected() {  # $1 = "<name> <size>" listing file; chunk expectations com
   size=$(stat -c %s "$out/state-$ts.done")
   grep -Fqx "state-$ts.done $size" "$listing" || { log "save verify: manifest state-$ts.done (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
   [ "$missing" = 0 ]
+}
+# Quota-aware guard for the 20 GiB free tier. mega-df (bytes, no -h) prints
+# "USED STORAGE: <used> <pct>% of <max>" plus a separate versions line; effective free space
+# subtracts versions too (they count against the quota server-side). The size estimate for the
+# coming snapshot is the newest complete snapshot already on MEGA (state changes slowly, and
+# the first-ever snapshot has no estimate -- it just uploads). Deletion policy:
+#   * snapshots inside the newest MEGA_KEEP are deleted ONLY after the new snapshot verifies
+#     (mega_prune after verify_expected, below in _save_locked);
+#   * before uploading, if free space cannot hold the estimate, only the excess beyond the
+#     newest MEGA_KEEP complete snapshots is pruned -- at least MEGA_KEEP verified snapshots
+#     always remain on MEGA, so the mirror is never left empty-handed by a failed upload;
+#   * if it still cannot fit, abort before streaming anything (no wasted bandwidth, previous
+#     snapshots intact, fingerprint untouched so the next autosave retries).
+MEGA_QUSED=0; MEGA_QMAX=0; MEGA_QVER=0; MEGA_QFREE=0
+mega_quota_read() {  # sets MEGA_QUSED/MEGA_QMAX/MEGA_QVER/MEGA_QFREE; 0 ok, 1 unavailable
+  local attempt=0 vals=""
+  while [ "$attempt" -lt 2 ]; do
+    attempt=$((attempt + 1))
+    if timeout 120 mega-df >"$WORK/mega-df.out" 2>/dev/null; then
+      vals=$(awk '/^USED STORAGE:/ {used=$3; max=$NF} /^Total size taken up by file versions:/ {ver=$NF} END {if (used != "" && max != "") print used+0, max+0, ver+0}' "$WORK/mega-df.out")
+      if [ -n "$vals" ]; then
+        read -r MEGA_QUSED MEGA_QMAX MEGA_QVER <<<"$vals"
+        MEGA_QFREE=$(( MEGA_QMAX - MEGA_QUSED - MEGA_QVER ))
+        return 0
+      fi
+    fi
+    [ "$attempt" -lt 2 ] && sleep 3
+  done
+  return 1
+}
+mega_totals() {  # $1 = "<name> <size>" listing -> "<ts> <total bytes>" per COMPLETE snapshot
+  awk '{n=$1; sub(/^state-/, "", n); split(n, a, "."); sz[a[1]] += $2; if ($1 ~ /\.done$/) done[a[1]] = 1}
+       END {for (t in sz) if (done[t]) print t, sz[t]}' "$1"
+}
+mega_quota_guard() {
+  [ "${MEGA_ACTIVE:-0}" = 1 ] || return 0
+  local listing="$WORK/mega-quota-$ts.listing" totals="" newest="" estimate=0 count=0
+  ckpt_status running "Checking MEGA quota"
+  ckpt_log "Checking MEGA quota (free tier is limited)"
+  if mega_listing_retry "$listing"; then
+    totals=$(mega_totals "$listing")
+    count=$(printf '%s\n' "$totals" | grep -c . || true); count=$(printf '%s' "$count" | tr -dc 0-9); [ -n "$count" ] || count=0
+    newest=$(printf '%s\n' "$totals" | awk '{print $1}' | sort_stamps | head -n 1)
+    if [ -n "$newest" ]; then
+      estimate=$(printf '%s\n' "$totals" | awk -v t="$newest" '$1 == t {print $2}'); estimate=$(printf '%s' "$estimate" | tr -dc 0-9); [ -n "$estimate" ] || estimate=0
+    fi
+  else
+    log "MEGA quota guard: could not list $MEGA_FOLDER before upload -- proceeding without the pre-check (post-upload verification still applies)"
+  fi
+  if ! mega_quota_read; then
+    log "MEGA quota guard: mega-df unavailable -- proceeding without the pre-check (post-upload verification still applies)"
+    return 0
+  fi
+  local human_free human_est
+  human_free=$(numfmt --to=iec-i --suffix=B "$MEGA_QFREE" 2>/dev/null || echo "$MEGA_QFREE")
+  ckpt_log "MEGA quota: used $(numfmt --to=iec-i --suffix=B "$MEGA_QUSED" 2>/dev/null || echo "$MEGA_QUSED") of $(numfmt --to=iec-i --suffix=B "$MEGA_QMAX" 2>/dev/null || echo "$MEGA_QMAX") (versions $(numfmt --to=iec-i --suffix=B "$MEGA_QVER" 2>/dev/null || echo "$MEGA_QVER")), free $human_free; keeping newest $MEGA_KEEP on MEGA"
+  log "MEGA quota: used=$MEGA_QUSED max=$MEGA_QMAX versions=$MEGA_QVER free=$MEGA_QFREE complete_snapshots=$count keep=$MEGA_KEEP estimate=$estimate"
+  [ "$estimate" -gt 0 ] || return 0
+  human_est=$(numfmt --to=iec-i --suffix=B "$estimate" 2>/dev/null || echo "$estimate")
+  if [ "$MEGA_QFREE" -lt "$estimate" ]; then
+    log "MEGA quota guard: free $MEGA_QFREE bytes is below the estimated snapshot size $estimate (newest complete snapshot) -- pre-pruning only the excess beyond the newest $MEGA_KEEP verified snapshots"
+    ckpt_log "MEGA quota low (free $human_free, snapshot ~$human_est): pruning snapshots beyond the newest $MEGA_KEEP verified ones before upload"
+    if [ "$count" -gt "$MEGA_KEEP" ]; then
+      mega_prune "$ts" "$listing" || log "WARNING: MEGA quota pre-prune reported a problem (continuing to the re-check)"
+      if mega_listing_retry "$listing"; then
+        totals=$(mega_totals "$listing")
+        count=$(printf '%s\n' "$totals" | grep -c . || true); count=$(printf '%s' "$count" | tr -dc 0-9); [ -n "$count" ] || count=0
+      fi
+      if ! mega_quota_read; then
+        # Stale pre-prune numbers must not abort a save that may now fit; the upload itself
+        # (and its quota failure -> rollback path) is the authority from here.
+        log "MEGA quota guard: mega-df unavailable after pre-prune -- proceeding to upload"
+        return 0
+      fi
+      log "MEGA quota guard after pre-prune: free=$MEGA_QFREE complete_snapshots=$count"
+      ckpt_log "MEGA quota after pre-prune: free $(numfmt --to=iec-i --suffix=B "$MEGA_QFREE" 2>/dev/null || echo "$MEGA_QFREE"), $count complete snapshot(s) kept"
+    fi
+  fi
+  if [ "$estimate" -gt 0 ] && [ "$MEGA_QFREE" -lt "$estimate" ]; then
+    log "MEGA quota guard: ABORT -- free $MEGA_QFREE bytes cannot hold the estimated $estimate-byte snapshot even after pruning to the newest $MEGA_KEEP verified snapshots ($count kept, untouched)"
+    echo "::error title=MEGA quota exhausted::free $MEGA_QFREE bytes < estimated snapshot $estimate bytes with $count verified snapshot(s) kept; free space on MEGA or upgrade the plan (previous snapshots intact)"
+    ckpt_status failed "MEGA quota exhausted; previous snapshots intact"
+    ckpt_log "MEGA mirror ABORTED before upload: quota exhausted (free $human_free < snapshot ~$human_est). Free space on MEGA or upgrade; previous snapshots intact."
+    return 1
+  fi
+  return 0
 }
 
 # Best-effort pointer for auto-resume across quick tunnels (their hostname changes every run).
@@ -578,6 +671,13 @@ _save_locked() (
   export REPO TAG TS="$ts" OUT="$out" UPLOAD_TIMEOUT MAX_UPLOADS
   export MEGA_ENABLED="$MEGA_ACTIVE" MEGA_FOLDER MEGA_UPLOAD_TIMEOUT MEGA_RETRIES
 
+  # Free-tier quota guard: abort (or pre-prune the excess beyond MEGA_KEEP) BEFORE streaming a
+  # snapshot that cannot fit, instead of failing minutes into the upload.
+  if ! mega_quota_guard; then
+    log "SAVE FAILED: aborted by the MEGA quota guard -- previous snapshots intact, nothing was uploaded"
+    return 1
+  fi
+
   ckpt_status running "Compressing, encrypting and uploading snapshot"
   ckpt_log "Uploading snapshot chunks"
   # Stream the original tree directly: no second full-state copy and no complete compressed output.
@@ -619,7 +719,10 @@ _save_locked() (
   done
   if [ "$pipeline_rc" -ne 0 ] || find "$OUT" -maxdepth 1 -name 'state-*.failed' -print -quit | grep -q .; then
     log "save upload: the stream or at least one chunk failed; the new snapshot will not be marked complete"
-    [ "${MEGA_ACTIVE:-0}" = 1 ] && log "save upload: rolling the partial snapshot back on MEGA as well"
+    if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+      log "save upload: rolling the partial snapshot back on MEGA as well"
+      ckpt_log "MEGA mirror: a chunk upload failed after retries -- snapshot rolled back on GitHub and MEGA, previous checkpoint intact. Check the run log (MEGA mirror lines) for the cause."
+    fi
     echo "::error title=Checkpoint upload failed::a chunk upload failed after retries; snapshot rolled back on both stores, previous snapshot intact"
     cleanup_ts_assets
     return 1
@@ -631,6 +734,7 @@ _save_locked() (
     ckpt_log "Publishing manifest to MEGA"
     mega_put_retry "$out/state-$ts.done" "$MEGA_FOLDER/" "$out/state-$ts.mega-manifest.log" \
       || { log "SAVE FAILED: MEGA manifest upload failed after $MEGA_RETRIES attempt(s) -- rolling snapshot $ts back on both stores (previous snapshot intact)"
+           ckpt_log "MEGA mirror: manifest upload failed after $MEGA_RETRIES attempt(s) -- snapshot rolled back on GitHub and MEGA, previous checkpoint intact"
            echo "::error title=MEGA mirror failed::manifest upload failed after $MEGA_RETRIES attempt(s); checkpoint rolled back, previous snapshot intact"
            tail -n 3 "$out/state-$ts.mega-manifest.log" 2>/dev/null | cut -c1-200 | while IFS= read -r _l; do log "MEGA manifest upload: $_l"; done
            cleanup_ts_assets; return 1; }
@@ -653,11 +757,13 @@ _save_locked() (
   if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
     if ! mega_listing_retry "$mega_list"; then
       log "save verify: could not list MEGA folder $MEGA_FOLDER after $MEGA_RETRIES attempt(s) -- rolling snapshot $ts back"
+      ckpt_log "MEGA mirror: could not list the mirror folder after $MEGA_RETRIES attempt(s) -- snapshot rolled back on both stores, previous checkpoint intact"
       echo "::error title=MEGA mirror unverifiable::could not list $MEGA_FOLDER after $MEGA_RETRIES attempt(s); checkpoint rolled back, previous snapshot intact"
       cleanup_ts_assets; return 1
     fi
     if ! verify_expected "$mega_list"; then
       log "save verify: MEGA listing incomplete/mismatched for snapshot $ts -- rolling back (remote listing was: $(head -n 5 "$mega_list" 2>/dev/null | tr '\n' ';'))"
+      ckpt_log "MEGA mirror: remote listing does not match the uploaded snapshot (missing/mismatched chunk or manifest) -- rolled back on both stores, previous checkpoint intact"
       echo "::error title=MEGA mirror incomplete::remote listing does not match the local chunk sizes/manifest; checkpoint rolled back, previous snapshot intact"
       cleanup_ts_assets; return 1
     fi
@@ -693,7 +799,11 @@ $keep_ts";; esac
   else
     ckpt_status success "Checkpoint saved successfully"
   fi
-  ckpt_log "Checkpoint saved successfully ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
+  if [ "${MEGA_ACTIVE:-0}" = 1 ]; then
+    ckpt_log "Checkpoint saved successfully ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s -- verified on GitHub and MEGA (newest $MEGA_KEEP kept on MEGA)"
+  else
+    ckpt_log "Checkpoint saved successfully ($nchunks chunk(s), $size) in $(( $(date +%s) - T0 ))s"
+  fi
 )
 
 # Kill a complete save process group and wait until it is gone. Background uploaders inherit the
