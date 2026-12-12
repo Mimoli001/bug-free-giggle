@@ -12,8 +12,12 @@
 #                           repository the link may instead go to the run summary. With
 #                           neither, this workflow aborts fail-closed instead of publishing
 #                           the one-time link anywhere readable.
+#   CF_API_TOKEN (optional secret, CF_EMAIL only for a Global API Key) enables the fallback below.
+#   CF_DOMAIN    (optional repo variable, default mezd.ir) domain used by the fallback.
 # What happens: a loopback-only page (telegram-login.py) is exposed through a short-lived
-# Cloudflare quick tunnel behind a random one-time token. You enter your phone number, the
+# Cloudflare quick tunnel behind a random one-time token. If the quick tunnel does not come up,
+# a named tunnel on a random-word subdomain of CF_DOMAIN is created instead and removed again
+# when the run ends. You enter your phone number, the
 # confirmation code, and your two-step password if the account has one. Nothing sensitive is
 # printed in the workflow log -- the page server suppresses request logging entirely -- and
 # the runner deletes the page as soon as the outcome is reported.
@@ -32,7 +36,7 @@ permissions:
 jobs:
   login:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
@@ -67,7 +71,7 @@ jobs:
           cloudflared --version
 
       - name: Temporary Telegram login page
-        timeout-minutes: 18
+        timeout-minutes: 20
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -78,6 +82,9 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_EMAIL: ${{ secrets.CF_EMAIL }}
+          CF_DOMAIN: ${{ vars.CF_DOMAIN || 'mezd.ir' }}
         run: |
           set -uo pipefail
           token="$(openssl rand -hex 32)"
@@ -97,22 +104,58 @@ jobs:
           cf_pid=$!
           url=""
           for _ in $(seq 30); do
-            url=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cf.log" 2>/dev/null \
+            found=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cf.log" 2>/dev/null \
                   | grep -v '^https://api\.' | head -n 1 || true)
-            [ -n "$url" ] && break
-            if ! kill -0 "$cf_pid" 2>/dev/null; then
-              echo "::error title=Login page::the tunnel exited during startup"
-              tail -n 20 "$RUNNER_TEMP/cf.log" 2>/dev/null | sed 's/^/  /' || true
-              exit 1
+            # An address alone is not enough: the connector must be registered too.
+            if [ -n "$found" ] && grep -q 'Registered tunnel connection' "$RUNNER_TEMP/cf.log"; then
+              url="$found"; break
             fi
+            kill -0 "$cf_pid" 2>/dev/null || break
             sleep 2
           done
-          [ -n "$url" ] || { echo "::error title=Login page::the tunnel did not come up"; exit 1; }
 
-          python3 .github/terminal/telegram-login.py \
+          fallback=0
+          if [ -z "$url" ]; then
+            echo "::warning title=Login page::temporary tunnel failed; falling back to $CF_DOMAIN"
+            tail -n 20 "$RUNNER_TEMP/cf.log" 2>/dev/null | sed 's/^/  /' || true
+            kill "$cf_pid" 2>/dev/null || true
+            wait "$cf_pid" 2>/dev/null || true
+            cf_pid=""
+            [ -n "$CF_API_TOKEN" ] || { echo "::error title=Login page::set the CF_API_TOKEN secret to use $CF_DOMAIN"; exit 1; }
+
+            adjectives=(amber bold calm clever coral crisp gentle golden happy lucky mellow quiet rapid silver sunny wild)
+            nouns=(otter falcon river cedar comet harbor meadow panda pine tiger willow lark maple pebble cloud fox)
+            sub="${adjectives[RANDOM % ${#adjectives[@]}]}-${nouns[RANDOM % ${#nouns[@]}]}-$(openssl rand -hex 2)"
+            domain="${CF_DOMAIN#*://}"; domain="${domain%%/*}"
+            host="$sub.$domain"
+            # Recorded before provisioning so the cleanup step also removes a half-created setup.
+            echo "LOGIN_HOST=$host" >> "$GITHUB_ENV"
+            # A full hostname as CF_DOMAIN is used verbatim by cloudflare.sh, so the fixed
+            # terminal hostname is never touched.
+            CF_DOMAIN="$host" N="" TTYD_PORT=8765 bash .github/terminal/cloudflare.sh provision || exit 1
+            url="https://$(cat "$RUNNER_TEMP/state-work/cf-named.host")"
+            env -i PATH="$PATH" HOME="$HOME" \
+              cloudflared tunnel --no-autoupdate --protocol http2 run \
+              --token-file "$RUNNER_TEMP/state-work/cf-named.token" \
+              >"$RUNNER_TEMP/cf.log" 2>&1 &
+            cf_pid=$!
+            fallback=1
+          fi
+
+          env -u CF_API_TOKEN -u CF_EMAIL python3 .github/terminal/telegram-login.py \
             --token-file "$RUNNER_TEMP/tg-login-token" --port 8765 --timeout-seconds 900 \
             >"$RUNNER_TEMP/tg-login.stdout" 2>"$RUNNER_TEMP/tg-login.stderr" &
           server_pid=$!
+
+          if [ "$fallback" = 1 ]; then
+            # A new DNS record needs a moment; 403 is the page refusing a request without token.
+            ready=0
+            for _ in $(seq 20); do
+              sleep 3
+              [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$url/")" = 403 ] && { ready=1; break; }
+            done
+            [ "$ready" = 1 ] || echo "::warning title=Login page::$url is not reachable yet; open the link again after a minute"
+          fi
 
           link="$url/?k=$token"
           chat="${TG_ADMIN_ID:-$TG_CHAT_ID}"
@@ -161,3 +204,43 @@ jobs:
             sed 's/^/  /' "$RUNNER_TEMP/tg-login.stderr" 2>/dev/null | tail -n 50 || true
             exit 1
           fi
+
+      - name: Remove the fallback subdomain
+        if: always() && env.LOGIN_HOST != ''
+        timeout-minutes: 3
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_EMAIL: ${{ secrets.CF_EMAIL }}
+        run: |
+          set -uo pipefail
+          token="$(printf %s "$CF_API_TOKEN" | tr -d ' \t\r\n')"
+          email="$(printf %s "${CF_EMAIL:-}" | tr -d ' \t\r\n')"
+          host="$(printf %s "$LOGIN_HOST" | tr 'A-Z' 'a-z')"; host="${host%.}"
+          conf="$RUNNER_TEMP/.cf-clean.conf"
+          if [ -n "$email" ] && printf %s "$token" | grep -Eq '^[0-9a-fA-F]{37}$'; then
+            (umask 077; printf 'header = "X-Auth-Email: %s"\nheader = "X-Auth-Key: %s"\n' "$email" "$token" > "$conf")
+          else
+            (umask 077; printf 'header = "Authorization: Bearer %s"\n' "$token" > "$conf")
+          fi
+          cf() { curl -sS -m 30 -K "$conf" -X "$1" "https://api.cloudflare.com/client/v4$2"; }
+          zone=""; account=""; cand="${host#*.}"
+          while [[ "$cand" == *.* ]]; do
+            r=$(cf GET "/zones?name=$cand")
+            zone=$(jq -r '.result[0].id // empty' <<<"$r")
+            [ -n "$zone" ] && { account=$(jq -r '.result[0].account.id' <<<"$r"); break; }
+            cand="${cand#*.}"
+          done
+          [ -n "$zone" ] || { echo "::warning::cleanup: zone not found; check Cloudflare for leftovers"; exit 0; }
+          name="gha-terminal-${host//./-}"
+          tunnel=$(cf GET "/accounts/$account/cfd_tunnel?name=$name&is_deleted=false" | jq -r '.result[0].id // empty')
+          if [ -n "$tunnel" ]; then
+            # Delete only the CNAME that points at this run's own tunnel.
+            for rid in $(cf GET "/zones/$zone/dns_records?name=$host" \
+                | jq -r --arg c "$tunnel.cfargotunnel.com" '.result[] | select(.type=="CNAME" and .content==$c) | .id'); do
+              cf DELETE "/zones/$zone/dns_records/$rid" >/dev/null
+            done
+            cf DELETE "/accounts/$account/cfd_tunnel/$tunnel/connections" >/dev/null
+            ok=$(cf DELETE "/accounts/$account/cfd_tunnel/$tunnel" | jq -r '.success')
+            [ "$ok" = true ] || echo "::warning::cleanup: tunnel $name was not deleted"
+          fi
+          rm -rf "$conf" "$RUNNER_TEMP/state-work"
