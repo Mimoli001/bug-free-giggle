@@ -154,7 +154,13 @@ async function checkpointStatus() {
   if (stText) {
     try {
       const parsed = JSON.parse(stText);
-      if (parsed && typeof parsed === 'object') Object.assign(status, parsed);
+      // The status file is workspace-writable: accept only a known state word and bounded
+      // fields, so a planted file cannot inject arbitrary state/fields into the UI.
+      if (parsed && typeof parsed === 'object') {
+        if (['idle', 'queued', 'running', 'success', 'failed'].includes(parsed.state)) status.state = parsed.state;
+        if (typeof parsed.msg === 'string') status.msg = parsed.msg.slice(0, 300);
+        if (Number.isFinite(parsed.ts)) status.ts = parsed.ts;
+      }
     } catch {}
   }
   let log = [];
@@ -171,6 +177,17 @@ async function requestCheckpoint() {
   if (lst && lst.isDirectory()) throw httpErr(409, '.save-now is a directory; remove it before requesting a checkpoint');
   if (lst && !lst.isFile()) await fsp.unlink(CKPT_TRIGGER);
   await fsp.writeFile(CKPT_TRIGGER, '', 'utf8');
+  // Reflect "queued" immediately (unless a save is already running) so a request made while an
+  // autosave occupies the hold loop does not look ignored for minutes; hold overwrites this
+  // with its own queued/running/success states as the save progresses.
+  try {
+    const cur = await checkpointStatus();
+    if (cur.state !== 'running') {
+      const tmp = CKPT_STATUS + '.tmp';
+      await fsp.writeFile(tmp, JSON.stringify({ state: 'queued', msg: 'Checkpoint queued', ts: (Date.now() / 1000) | 0 }));
+      await fsp.rename(tmp, CKPT_STATUS);
+    }
+  } catch {}
   return checkpointStatus();
 }
 

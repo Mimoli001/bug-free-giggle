@@ -9,8 +9,8 @@ set -euo pipefail
 MAX_UPLOADS="${MAX_UPLOADS:-4}"
 case "$MAX_UPLOADS" in ''|*[!0-9]*) MAX_UPLOADS=4;; esac
 [ "$MAX_UPLOADS" -ge 1 ] || MAX_UPLOADS=4
-MEGA_UPLOAD_TIMEOUT="${MEGA_UPLOAD_TIMEOUT:-300}"
-case "$MEGA_UPLOAD_TIMEOUT" in ''|*[!0-9]*) MEGA_UPLOAD_TIMEOUT=300;; esac
+MEGA_UPLOAD_TIMEOUT="${MEGA_UPLOAD_TIMEOUT:-200}"
+case "$MEGA_UPLOAD_TIMEOUT" in ''|*[!0-9]*) MEGA_UPLOAD_TIMEOUT=200;; esac
 [ "$MEGA_UPLOAD_TIMEOUT" -ge 30 ] || MEGA_UPLOAD_TIMEOUT=300
 MEGA_RETRIES="${MEGA_RETRIES:-3}"
 case "$MEGA_RETRIES" in ''|*[!0-9]*) MEGA_RETRIES=3;; esac
@@ -24,9 +24,11 @@ esac
 # pool counters; each helper exits after spawning its upload, while the uploader cleans itself.
 # Bounded + self-healing: a worker killed without its cleanup trap leaves a stale .active file
 # that would wedge every later chunk (and therefore the whole save) forever, so dead workers'
-# markers are reaped here; the wait itself is still capped as a last resort.
+# markers are reaped here; the wait itself is still capped as a last resort. `waited` counts
+# 0.2s ticks, so the cap is 3600 ticks = 720s: above the longest legitimate worker lifetime
+# (3 attempts x 200s to MEGA), below the save-level caps that kill a wedged save anyway.
 waited=0
-while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "$MAX_UPLOADS" ] && [ "$waited" -lt 900 ]; do
+while [ "$(find "$OUT" -maxdepth 1 -name 'state-*.active' -print | wc -l)" -ge "$MAX_UPLOADS" ] && [ "$waited" -lt 3600 ]; do
   for active_file in "$OUT"/*.active; do
     [ -e "$active_file" ] || continue
     wpid=$(cat "${active_file%.active}.worker" 2>/dev/null || true)

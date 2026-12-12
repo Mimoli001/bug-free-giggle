@@ -45,8 +45,11 @@ MEGA_FOLDER="${MEGA_FOLDER:-/bug-free-giggle/terminal-state}"  # remote folder o
 case "$MEGA_FOLDER" in /*) ;; *) MEGA_FOLDER=/bug-free-giggle/terminal-state;; esac
 MEGA_FOLDER="${MEGA_FOLDER%/}"
 case "$MEGA_FOLDER" in ''|/|//*|*//*|*..*|*[[:space:]]*) MEGA_FOLDER=/bug-free-giggle/terminal-state;; esac
-MEGA_UPLOAD_TIMEOUT="${MEGA_UPLOAD_TIMEOUT:-300}" # per attempt, per chunk, to MEGA
-case "$MEGA_UPLOAD_TIMEOUT" in ''|*[!0-9]*) MEGA_UPLOAD_TIMEOUT=300;; esac
+MEGA_UPLOAD_TIMEOUT="${MEGA_UPLOAD_TIMEOUT:-200}" # per attempt, per chunk, to MEGA. Default keeps
+# the worst-case worker wait (3 attempts + 60s) inside the 840s final-save cap; raising this or
+# MEGA_RETRIES via repo variables can exceed that cap, which then kills the save (previous
+# snapshot intact) instead of letting every retry finish.
+case "$MEGA_UPLOAD_TIMEOUT" in ''|*[!0-9]*) MEGA_UPLOAD_TIMEOUT=200;; esac
 [ "$MEGA_UPLOAD_TIMEOUT" -ge 30 ] || MEGA_UPLOAD_TIMEOUT=300
 MEGA_LOGIN_TIMEOUT="${MEGA_LOGIN_TIMEOUT:-180}"   # per login attempt (fetching nodes can be slow)
 case "$MEGA_LOGIN_TIMEOUT" in ''|*[!0-9]*) MEGA_LOGIN_TIMEOUT=180;; esac
@@ -177,11 +180,23 @@ ckpt_clear_link() {
 ckpt_chown() {  # chown only a regular, non-symlink file
   if [ -f "$1" ] && [ ! -L "$1" ]; then $SUDO chown 1000:1000 "$1" 2>/dev/null || true; fi
 }
+ckpt_write() {  # $1 = path, $2 = append|truncate; content on stdin. O_NOFOLLOW open: a symlink
+  # swapped in after ckpt_clear_link's check is refused by the open itself, never written through.
+  $SUDO python3 -c '
+import os, sys
+path, mode = sys.argv[1], sys.argv[2]
+flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if mode == "append" else os.O_TRUNC)
+data = sys.stdin.buffer.read()
+fd = os.open(path, flags, 0o644)
+try: os.write(fd, data)
+finally: os.close(fd)
+' "$1" "$2"
+}
 ckpt_log() {
   [ -n "${CHECKPOINT_LOG:-}" ] || return 0
   [ -d "$STATE_DIR/workspaces" ] || return 0
   ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint.log"
-  printf '[%s] %s\n' "$(date +%H:%M:%S)" "$1" | $SUDO tee -a "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
+  printf '[%s] %s\n' "$(date +%H:%M:%S)" "$1" | ckpt_write "$STATE_DIR/workspaces/.checkpoint.log" append >/dev/null 2>&1 || true
   ckpt_chown "$STATE_DIR/workspaces/.checkpoint.log"
 }
 ckpt_status() {
@@ -189,7 +204,7 @@ ckpt_status() {
   [ -d "$STATE_DIR/workspaces" ] || return 0
   local msg=${2//\"/}
   ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint-status.json.tmp"
-  printf '{"state":"%s","msg":"%s","ts":%s}\n' "$1" "$msg" "$(date +%s)" | $SUDO tee "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" >/dev/null 2>&1 || return 0
+  printf '{"state":"%s","msg":"%s","ts":%s}\n' "$1" "$msg" "$(date +%s)" | ckpt_write "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" truncate >/dev/null 2>&1 || return 0
   $SUDO mv -f "$STATE_DIR/workspaces/.checkpoint-status.json.tmp" "$STATE_DIR/workspaces/.checkpoint-status.json" 2>/dev/null || true
   ckpt_chown "$STATE_DIR/workspaces/.checkpoint-status.json"
 }
@@ -353,6 +368,8 @@ verify_expected() {  # $1 = "<name> <size>" listing file; chunk expectations com
 #     always remain on MEGA, so the mirror is never left empty-handed by a failed upload;
 #   * if it still cannot fit, abort before streaming anything (no wasted bandwidth, previous
 #     snapshots intact, fingerprint untouched so the next autosave retries).
+# Callers: _save_locked only -- $ts is reached through bash dynamic scope (same as $out in
+# verify_expected).
 MEGA_QUSED=0; MEGA_QMAX=0; MEGA_QVER=0; MEGA_QFREE=0
 mega_quota_read() {  # sets MEGA_QUSED/MEGA_QMAX/MEGA_QVER/MEGA_QFREE; 0 ok, 1 unavailable
   local attempt=0 vals=""
@@ -562,34 +579,38 @@ _save_locked() (
     return 0
   fi
   rm -rf "$snap" "$out"; mkdir -p "$out" "$snap"
-  cleanup_save() {
+  # Stop detached chunk uploaders (TERM the worker, then its timeout/gh|mega-put child; KILL
+  # after a grace period). Used by cleanup_save and, before rollback, by the upload-wait
+  # timeout path -- deleting remote assets while a worker can still re-upload would race it.
+  stop_upload_workers() {
     local worker pid waited
-    # Detached uploaders must not outlive this save. Normally no active worker remains here; on
-    # cancellation or a failed wait, stop the child process first, then its timeout/gh worker.
-    if find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; then
-      for worker in "$OUT"/state-*.worker; do
-        [ -f "$worker" ] || continue
-        pid=$(cat "$worker" 2>/dev/null || true)
-        case "$pid" in ''|*[!0-9]*) continue;; esac
-        # Verify identity before signalling: a stale pidfile must never kill a reused pid.
-        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
-        pkill -TERM -P "$pid" 2>/dev/null || true
-        kill -TERM "$pid" 2>/dev/null || true
-      done
-      for waited in $(seq 1 10); do
-        find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q . || break
-        sleep 1
-      done
-      for worker in "$OUT"/state-*.worker; do
-        [ -f "$worker" ] || continue
-        pid=$(cat "$worker" 2>/dev/null || true)
-        case "$pid" in ''|*[!0-9]*) continue;; esac
-        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
-        pkill -KILL -P "$pid" 2>/dev/null || true
-        kill -KILL "$pid" 2>/dev/null || true
-      done
-    fi
+    find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q . || return 0
+    for worker in "$OUT"/state-*.worker; do
+      [ -f "$worker" ] || continue
+      pid=$(cat "$worker" 2>/dev/null || true)
+      case "$pid" in ''|*[!0-9]*) continue;; esac
+      # Verify identity before signalling: a stale pidfile must never kill a reused pid.
+      tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
+      pkill -TERM -P "$pid" 2>/dev/null || true
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for waited in $(seq 1 10); do
+      find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q . || break
+      sleep 1
+    done
+    for worker in "$OUT"/state-*.worker; do
+      [ -f "$worker" ] || continue
+      pid=$(cat "$worker" 2>/dev/null || true)
+      case "$pid" in ''|*[!0-9]*) continue;; esac
+      tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'state-upload-chunk' || continue
+      pkill -KILL -P "$pid" 2>/dev/null || true
+      kill -KILL "$pid" 2>/dev/null || true
+    done
+  }
+  cleanup_save() {
+    stop_upload_workers
     mega_logout_quiet                   # no-op unless this save logged in to MEGA
+    rm -f "$WORK"/mega-quota-*.listing "$WORK/mega-df.out" "$WORK/mega-login.log" "$WORK/mega-whoami.log" "$WORK/mega-mkdir.log" 2>/dev/null || true
     rm -rf "$snap" "$out"
   }
   trap cleanup_save EXIT                 # failed uploads must not fill the runner or outlive final
@@ -711,6 +732,7 @@ _save_locked() (
   while find "$OUT" -maxdepth 1 -name 'state-*.active' -print -quit | grep -q .; do
     if [ "$upload_wait" -le 0 ]; then
       log "save upload: workers exceeded $((attempts_n * per_attempt + 60))s; stopping the remaining uploads"
+      stop_upload_workers                # before rollback: a live worker could re-upload after cleanup
       cleanup_ts_assets
       return 1
     fi
@@ -775,7 +797,9 @@ _save_locked() (
   # Retention: keep the newest $KEEP complete snapshots. The snapshot just published is ALWAYS
   # kept (explicit guard, independent of sort/pagination quirks above), and only assets that parse
   # as state-* of an older, non-kept snapshot are deleted -- never unrelated release assets.
-  keep_ts=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps | head -n "$KEEP")
+  # Retention is housekeeping on an already-verified snapshot: a listing failure here must not
+  # abort the save before its success status (the fingerprint is already recorded).
+  keep_ts=$(assets | sed -n 's/^state-\([0-9]\+\)\.done$/\1/p' | sort_stamps | head -n "$KEEP") || keep_ts="$ts"
   case " $keep_ts " in *" $ts "*) ;; *) keep_ts="$ts
 $keep_ts";; esac
   for a in $(assets); do
@@ -2352,7 +2376,8 @@ NGX
         if [ "$up" = 1 ]; then
           quick_url="$qurl"
           printf %s "$quick_url" > "$WORK/quick-url"
-          log "temporary quick tunnel is also up: $quick_url"
+          [ -n "${TTYD_PASS:-}" ] && log "temporary quick tunnel is also up: $quick_url" \
+            || log "temporary quick tunnel is also up (URL withheld from this log while TTYD_PASS is unset)"
         else
           url="$qurl"
         fi
@@ -2375,9 +2400,14 @@ NGX
     notify "Terminal ready: ${url:-<URL not ready, see Actions log>}"
     log "terminal URL sent to Telegram"
   elif [ -n "$named_token" ] && [ "$up" = 1 ]; then
-    log "terminal URL: $url (fixed address)"
+    # Withheld from the (potentially public) Actions log unless basic auth protects the shell.
+    [ -n "${TTYD_PASS:-}" ] && log "terminal URL: $url (fixed address)" \
+      || log "terminal URL is ready but withheld from this log while TTYD_PASS is unset (set TTYD_PASS to see it here)"
+  elif [ -n "$url" ]; then
+    [ -n "${TTYD_PASS:-}" ] && log "terminal URL: $url" \
+      || log "terminal URL is ready but withheld from this log while TTYD_PASS is unset (set TTYD_PASS to see it here)"
   else
-    log "terminal URL: ${url:-<not ready, see cf.log>}"
+    log "terminal URL: <not ready, see cf.log>"
   fi
   if [ "$opencode_ok" = 1 ] && [ -n "$url" ]; then
     printf %s "$url" > "$WORK/opencode-url"
@@ -2497,7 +2527,7 @@ hold() {
     if [ -L "$STATE_DIR/workspaces/.save-now" ] || { [ -e "$STATE_DIR/workspaces/.save-now" ] && [ ! -d "$STATE_DIR/workspaces/.save-now" ]; }; then
       $SUDO rm -f "$STATE_DIR/workspaces/.save-now"; want=1; manual=1   # touch /workspaces/.save-now, or Settings -> Request checkpoint
       ckpt_clear_link "$STATE_DIR/workspaces/.checkpoint.log"
-      printf '' | $SUDO tee "$STATE_DIR/workspaces/.checkpoint.log" >/dev/null 2>&1 || true
+      printf '' | ckpt_write "$STATE_DIR/workspaces/.checkpoint.log" truncate >/dev/null 2>&1 || true
       ( CHECKPOINT_LOG=1; ckpt_status queued "Checkpoint queued"; ckpt_log "Checkpoint queued" )
     elif [ -d "$STATE_DIR/workspaces/.save-now" ]; then
       # A directory named .save-now (e.g. created in the Files UI) must never kill hold via rm -f
@@ -2506,6 +2536,7 @@ hold() {
       if [ -d "$STATE_DIR/workspaces/.save-now" ] && [ "$save_now_warned" = 0 ]; then
         save_now_warned=1
         log "WARNING: .save-now is a non-empty directory; manual checkpoints are disabled until it is removed"
+        ( CHECKPOINT_LOG=1; ckpt_status failed ".save-now is a directory; remove it in Files and request again"; ckpt_log "Checkpoint request dropped: .save-now is a non-empty directory" )
       fi
     fi
     # Periodic autosave is evaluated independently: a stuck .save-now directory above must not
@@ -2532,7 +2563,16 @@ hold() {
           terminate_group "$spid"; break
         fi
       done
-      wait "$spid" 2>/dev/null || log "autosave reported a problem (details above) — the next autosave will retry"
+      local save_rc=0
+      wait "$spid" 2>/dev/null || save_rc=$?
+      if [ "$save_rc" -ne 0 ]; then
+        log "autosave reported a problem (details above) — the next autosave will retry"
+        # A save killed by the deadline/max-duration caps never runs save()'s own failure
+        # status; without this the manual-checkpoint UI would sit on "running" forever.
+        if [ "$manual" = 1 ]; then
+          ( CHECKPOINT_LOG=1; ckpt_status failed "Checkpoint interrupted or failed; previous snapshot intact"; ckpt_log "Checkpoint interrupted/failed (rc=$save_rc); previous snapshot intact -- request again to retry" )
+        fi
+      fi
       spid=""; last=$(date +%s)
     fi
   done

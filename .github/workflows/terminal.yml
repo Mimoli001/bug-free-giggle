@@ -11,7 +11,7 @@
 #                     (non-interactive MEGAcmd login cannot answer an MFA prompt).
 #                     MEGA_FOLDER (optional repo variable) mirror folder, default
 #                     /bug-free-giggle/terminal-state; MEGA_UPLOAD_TIMEOUT (optional variable,
-#                     seconds per chunk attempt, default 300). The free tier is 20 GiB, so MEGA
+#                     seconds per chunk attempt, default 200). The free tier is 20 GiB, so MEGA
 #                     retention is quota-aware: MEGA_KEEP (optional variable, default 2) newest
 #                     complete snapshots are kept there (GitHub keeps KEEP=3). A pre-upload
 #                     mega-df check estimates the snapshot from the newest one on MEGA and, only
@@ -148,6 +148,7 @@ jobs:
       # here instead of silently degrading every later checkpoint to GitHub-only.
       - name: Install MEGAcmd (MEGA checkpoint mirror)
         run: |
+          set -eo pipefail
           if [ -z "${MEGA_EMAIL}${MEGA_PASSWORD}" ]; then
             echo "MEGA mirror not configured: set both MEGA_EMAIL and MEGA_PASSWORD secrets to enable it (checkpoints will be GitHub-only)."
             exit 0
