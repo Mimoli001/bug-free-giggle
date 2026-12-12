@@ -381,7 +381,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if cookie_token:
             self.send_header("Set-Cookie",
-                             f"tglogin={cookie_token}; HttpOnly; Secure; SameSite=Strict; Path=/")
+                             f"tglogin={cookie_token}; HttpOnly; Secure; SameSite=Lax; Path=/")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -455,17 +455,6 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _redirect_clean(self):
-        """302 to / after a token-in-URL GET, so ?k= leaves the address bar/history at once."""
-        self.send_response(302)
-        self.send_header("Location", "/")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Set-Cookie",
-                         f"tglogin={self.server.page_token}; HttpOnly; Secure; "
-                         "SameSite=Strict; Path=/")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
     def do_GET(self):
         try:
             parsed = urllib.parse.urlparse(self.path)
@@ -475,10 +464,10 @@ class _Handler(BaseHTTPRequestHandler):
                                         "<p>این صفحه فقط با لینک محرمانه یک‌بارمصرف اکشن باز می‌شود.</p>"),
                            status=403)
                 return
-            if query.get("k"):
-                self._redirect_clean()
-                return
-            cookie = None
+            # Serve the page right at the link, without a redirect: a link tapped in another app
+            # or site must work even when the browser withholds or drops the cookie, including
+            # after "open in external browser". The cookie only covers a later reload of "/".
+            cookie = self.server.page_token if query.get("k") else None
             with self.server.lock:
                 step = self.server.state["step"]
                 masked = mask_phone(self.server.state.get("phone") or "")
