@@ -209,6 +209,12 @@ ckpt_status() {
   ckpt_chown "$STATE_DIR/workspaces/.checkpoint-status.json"
 }
 
+ckpt_status_state() {  # current state word from the status file (regular file only), or empty
+  local f="$STATE_DIR/workspaces/.checkpoint-status.json"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  head -c 4096 "$f" 2>/dev/null | grep -o '"state":"[a-z]*"' | head -n 1 | cut -d'"' -f4 || true
+}
+
 # ---------------------------------------------------------------- MEGA mirror
 # Second checkpoint store through the official MEGAcmd CLI (mega-login/mega-put/mega-ls/...).
 # Enabled only when BOTH MEGA_EMAIL and MEGA_PASSWORD are set (the workflow installs MEGAcmd
@@ -241,12 +247,18 @@ mega_setup() {
   local attempt=0 ok=0 last_line=""
   while [ "$attempt" -lt "$MEGA_RETRIES" ]; do
     attempt=$((attempt + 1))
-    if timeout "$MEGA_LOGIN_TIMEOUT" mega-login "$MEGA_EMAIL" "$MEGA_PASSWORD" >"$WORK/mega-login.log" 2>&1 \
-       && timeout 60 mega-whoami >"$WORK/mega-whoami.log" 2>&1; then
-      ok=1; break
+    if timeout "$MEGA_LOGIN_TIMEOUT" mega-login "$MEGA_EMAIL" "$MEGA_PASSWORD" >"$WORK/mega-login.log" 2>&1; then
+      if timeout 60 mega-whoami >"$WORK/mega-whoami.log" 2>&1; then
+        ok=1; break
+      fi
+      last_line="whoami failed: $(tail -n 1 "$WORK/mega-whoami.log" 2>/dev/null | cut -c1-140)"
+    else
+      last_line=$(tail -n 1 "$WORK/mega-login.log" 2>/dev/null | cut -c1-160)
     fi
-    last_line=$(tail -n 1 "$WORK/mega-login.log" 2>/dev/null | cut -c1-160)
     log "MEGA mirror: login attempt $attempt/$MEGA_RETRIES failed${last_line:+ -- $last_line}"
+    # Manual checkpoints stream to the UI: surface the reason there too, not only in the
+    # Actions log (wrong credentials vs MFA vs network look identical without it).
+    ckpt_log "MEGA login attempt $attempt/$MEGA_RETRIES failed${last_line:+ -- $last_line}"
     if [ "$attempt" -lt "$MEGA_RETRIES" ]; then
       sleep 5
       # A successful login followed by a failed whoami leaves a live session behind; clear it
@@ -962,7 +974,13 @@ save() {
   if [ "$rc" -ne 0 ]; then
     log "SAVE FAILED (rc=$rc): this snapshot was not stored; the previous complete snapshot is still intact and the next autosave will retry"
     echo "::error title=State save failed::upload did not complete (rc=$rc); the previous snapshot is intact, next autosave will retry"
-    ckpt_status failed "Checkpoint failed; previous snapshot intact"
+    # Preserve a specific terminal status already written by the failing stage (e.g.
+    # "MEGA login failed...", "MEGA quota exhausted..."); only fill in the generic one when
+    # the stage died before it could report (still queued/running, or no status at all).
+    case "$(ckpt_status_state)" in
+      failed|success) ;;
+      *) ckpt_status failed "Checkpoint failed; previous snapshot intact" ;;
+    esac
     ckpt_log "Checkpoint FAILED (rc=$rc); previous snapshot intact"
   fi
   return "$rc"
@@ -2568,9 +2586,13 @@ hold() {
       if [ "$save_rc" -ne 0 ]; then
         log "autosave reported a problem (details above) — the next autosave will retry"
         # A save killed by the deadline/max-duration caps never runs save()'s own failure
-        # status; without this the manual-checkpoint UI would sit on "running" forever.
+        # status; without this the manual-checkpoint UI would sit on "running" forever. If
+        # save() already recorded a terminal state, keep its (more specific) message.
         if [ "$manual" = 1 ]; then
-          ( CHECKPOINT_LOG=1; ckpt_status failed "Checkpoint interrupted or failed; previous snapshot intact"; ckpt_log "Checkpoint interrupted/failed (rc=$save_rc); previous snapshot intact -- request again to retry" )
+          case "$(ckpt_status_state)" in
+            failed|success) log "manual checkpoint already reported its outcome (state=$(ckpt_status_state)); preserving it" ;;
+            *) ( CHECKPOINT_LOG=1; ckpt_status failed "Checkpoint interrupted; previous snapshot intact"; ckpt_log "Checkpoint interrupted/failed (rc=$save_rc) before it could report; previous snapshot intact -- request again to retry" ) ;;
+          esac
         fi
       fi
       spid=""; last=$(date +%s)
