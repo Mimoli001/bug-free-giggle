@@ -225,7 +225,12 @@ mega_setup() {
     fi
     last_line=$(tail -n 1 "$WORK/mega-login.log" 2>/dev/null | cut -c1-160)
     log "MEGA mirror: login attempt $attempt/$MEGA_RETRIES failed${last_line:+ -- $last_line}"
-    [ "$attempt" -lt "$MEGA_RETRIES" ] && sleep 5
+    if [ "$attempt" -lt "$MEGA_RETRIES" ]; then
+      sleep 5
+      # A successful login followed by a failed whoami leaves a live session behind; clear it
+      # so the next attempt cannot trip over an "already logged in" server-side session.
+      timeout 30 mega-logout >/dev/null 2>&1 || true
+    fi
   done
   if [ "$ok" != 1 ]; then
     log "MEGA mirror: login failed after $MEGA_RETRIES attempt(s) -- checkpoint aborted, previous snapshot intact"
@@ -323,10 +328,10 @@ verify_expected() {  # $1 = "<name> <size>" listing file; chunk expectations com
   local listing="$1" size name missing=0
   while read -r size name; do
     [ -n "$name" ] || continue
-    grep -qx "$name $size" "$listing" || { log "save verify: $name (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
+    grep -Fqx "$name $size" "$listing" || { log "save verify: $name (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
   done < "$out/state-$ts.sizes"
   size=$(stat -c %s "$out/state-$ts.done")
-  grep -qx "state-$ts.done $size" "$listing" || { log "save verify: manifest state-$ts.done (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
+  grep -Fqx "state-$ts.done $size" "$listing" || { log "save verify: manifest state-$ts.done (expected $size bytes) missing or size-mismatched in remote listing"; missing=1; }
   [ "$missing" = 0 ]
 }
 
@@ -592,8 +597,9 @@ _save_locked() (
 
   # The filter returns after starting each upload. Wait for every worker, then reject the whole
   # snapshot if any failed. The .done manifest is published only after all chunks are confirmed.
-  # Workers retry each chunk up to 3 attempts (state-upload-chunk.sh): the wait budget must
-  # cover all attempts, or a healthy retry gets killed ~30s in and the snapshot rejected.
+  # Workers retry each chunk per destination (state-upload-chunk.sh; 3 attempts to GitHub,
+  # MEGA_RETRIES to MEGA): the wait budget must cover all attempts, or a healthy retry gets
+  # killed and the snapshot rejected.
   # Per-attempt budget is the slower destination's timeout (chunks upload to GitHub and MEGA in
   # parallel), times that destination's retry count.
   local per_attempt="$UPLOAD_TIMEOUT" attempts_n=3
@@ -626,6 +632,7 @@ _save_locked() (
     mega_put_retry "$out/state-$ts.done" "$MEGA_FOLDER/" "$out/state-$ts.mega-manifest.log" \
       || { log "SAVE FAILED: MEGA manifest upload failed after $MEGA_RETRIES attempt(s) -- rolling snapshot $ts back on both stores (previous snapshot intact)"
            echo "::error title=MEGA mirror failed::manifest upload failed after $MEGA_RETRIES attempt(s); checkpoint rolled back, previous snapshot intact"
+           tail -n 3 "$out/state-$ts.mega-manifest.log" 2>/dev/null | cut -c1-200 | while IFS= read -r _l; do log "MEGA manifest upload: $_l"; done
            cleanup_ts_assets; return 1; }
   fi
   ckpt_log "Manifests published; verifying remote listings (names + exact sizes)"

@@ -100,6 +100,7 @@ jobs:
       MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
       MEGA_FOLDER: ${{ vars.MEGA_FOLDER }}
       MEGA_UPLOAD_TIMEOUT: ${{ vars.MEGA_UPLOAD_TIMEOUT }}
+      MEGA_RETRIES: ${{ vars.MEGA_RETRIES }}
       TTYD_USER: ${{ secrets.TTYD_USER }}
       TTYD_PASS: ${{ secrets.TTYD_PASS }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
